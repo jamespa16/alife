@@ -204,3 +204,18 @@ def test_storms_toggle_columns_and_reproducible(tmp_path):
         assert outs.setdefault(on, text) == text  # same seed, same CSV
     head = {on: next(csv.DictReader(t.splitlines())).keys() for on, t in outs.items()}
     assert {"rain", "struck"} <= head[1] and not {"rain", "struck"} & head[0]
+
+
+def test_volcano_toggle_columns_and_reproducible(tmp_path):
+    outs = {}
+    for on in (0, 1, 1):
+        log = tmp_path / f"v{on}.csv"
+        r = alife("--headless", "--steps", "160", "--seed", "2", "--log", str(log),
+                  "--log-every", "40", "--set", f"VOLCANO={on}", *SMALL)  # fmt: skip
+        assert r.returncode == 0, r.stderr
+        text = log.read_text()
+        assert outs.setdefault(on, text) == text  # same seed, same CSV
+    rows = {on: list(csv.DictReader(t.splitlines())) for on, t in outs.items()}
+    cols = {"erupting", "lava", "burned"}
+    assert cols <= rows[1][0].keys() and not cols & rows[0][0].keys()
+    assert float(rows[1][-1]["lava"]) > 0  # the first vent wakes at t=150

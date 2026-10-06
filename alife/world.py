@@ -8,6 +8,8 @@ import torch.nn.functional as F
 
 from . import brain, config
 from .config import (
+    ASH_DECAY,
+    ASH_FERT,
     ATTACK_BIAS,
     ATTACK_COST,
     ATTACK_RATE,
@@ -18,12 +20,17 @@ from .config import (
     BODY_MIN,
     BODY_MUT_STD,
     BOLT_FADE,
+    BOMB_DIST,
+    BOMB_LAVA,
+    BOMB_P,
+    BOMB_R,
     DAY_PERIOD,
     DAYNIGHT,
     DEV,
     DIET_INIT,
     DIET_MUT_STD,
     EAT_RATE,
+    ERUPT_STEPS,
     FERT_DRIFT,
     FOOD_GROWTH,
     GIVE_BIAS,
@@ -31,6 +38,12 @@ from .config import (
     GIVE_FLOOR,
     GIVE_RATE,
     K_MAX,
+    LAVA_COOL,
+    LAVA_FLOW,
+    LAVA_KILL,
+    LAVA_MIN,
+    LAVA_RATE,
+    LAVA_SPREAD,
     LOOP_MUT_P,
     MAX_AGE,
     MAX_SPEED,
@@ -94,6 +107,12 @@ from .config import (
     TERRAIN,
     TERRAIN_SCALE,
     THINK_COST,
+    VOLCANO,
+    VOLCANO_GAP,
+    VOLCANO_H,
+    VOLCANO_N,
+    VOLCANO_R,
+    VOLCANO_ROUGH,
     WALL_FRAC,
     G,
     H,
@@ -108,6 +127,9 @@ def blur(g, r=4):
     flat = g.reshape(-1, 1, *g.shape[-2:])
     out = F.avg_pool2d(F.pad(flat, (r,) * 4, mode="circular"), 2 * r + 1, 1)
     return out.reshape(g.shape)
+
+
+NBRS4 = ((1, 0), (-1, 0), (0, 1), (0, -1))  # (dy, dx); 8 looked no better, cost 2x
 
 
 def light_at(t):
@@ -153,6 +175,9 @@ class World:
         s.fert = (base * season).clamp(min=0.01)
         if TERRAIN:  # nothing grows in walls
             s.fert = s.fert * s.open
+        if VOLCANO:  # ash enriches the soil; nothing grows under molten lava
+            s.fert = s.fert * (1 + ASH_FERT * s.ash.clamp(max=1))
+            s.fert = s.fert * (s.lava < LAVA_KILL)
 
     def make_terrain(s):
         """Walls and poison from blurred noise: blobs, so most of the map stays open.
@@ -169,14 +194,53 @@ class World:
 
             s.wall = blobs(WALL_FRAC)
             s.poison = blobs(POISON_FRAC) & ~s.wall
+        s.terrain_maps()
+
+    def terrain_maps(s):
+        """Grids derived from wall and poison; rerun after changing either."""
         s.open = (~s.wall).float()
         s.poison_flat = s.poison.float().view(-1)
         # Sensors read these, blurred a little so a wall is felt before it is hit.
         s.terr_s = blur(torch.stack([s.wall.float(), s.poison.float()]), 2)
 
+    def make_volcanoes(s):
+        """Vents on cones of their own, over bumpy ground the lava runs down, plus
+        empty lava and ash grids. Walls are cleared off the cones. Draws RNG only
+        when VOLCANO is on."""
+        s.lava = torch.zeros(H, W, device=DEV)  # molten rock, thickness
+        s.ash = torch.zeros(H, W, device=DEV)  # cooled lava: fertile soil, fades
+        s.elev = torch.zeros(H, W, device=DEV)  # ground height; cooled lava adds
+        s.burned = torch.zeros((), dtype=torch.long, device=DEV)  # lava deaths
+        s.vent_pos = torch.zeros(VOLCANO_N, 2, device=DEV)
+        s.vent_wait = torch.zeros(VOLCANO_N, device=DEV)  # steps to the next eruption
+        s.vent_left = torch.zeros(VOLCANO_N, device=DEV)  # steps of eruption left
+        s.lava_busy = bool(VOLCANO)  # host flag: run the lava physics this step
+        s.busy_next = torch.ones((), dtype=torch.bool, device=DEV)
+        if not VOLCANO:
+            return
+        s.vent_pos = torch.rand(VOLCANO_N, 2, device=DEV) * s.size
+        s.vent_wait = VOLCANO_GAP * torch.rand(VOLCANO_N, device=DEV)
+        s.vent_wait[0] = 150  # the first one rumbles into life soon
+        n = torch.rand(1, 1, 4 * TERRAIN_SCALE, 4 * TERRAIN_SCALE, device=DEV)
+        rough = F.interpolate(n, size=(H, W), mode="bicubic")[0, 0]
+        d = s.vent_dist()
+        s.elev = VOLCANO_H * (-d / VOLCANO_R).exp().amax(0) + VOLCANO_ROUGH * rough
+        if TERRAIN:  # a volcano is its own mountain: no walls on the cone
+            cone = (d < 0.6 * VOLCANO_R).any(0)
+            s.wall &= ~cone
+            s.poison &= ~cone
+            s.terrain_maps()
+
+    def vent_dist(s):
+        """Wrapped distance from each vent to every cell centre, [VOLCANO_N, H, W]."""
+        dx = torus_delta(torch.arange(W, device=DEV) + 0.5, s.vent_pos[:, 0:1], W)
+        dy = torus_delta(torch.arange(H, device=DEV) + 0.5, s.vent_pos[:, 1:2], H)
+        return (dx[:, None, :] ** 2 + dy[:, :, None] ** 2).sqrt()
+
     def reset(s):
         s.t = 0
         s.make_terrain()
+        s.make_volcanoes()
         s.update_fert()
         s.food = s.fert.clone()
         s.phero = torch.zeros(PHERO_CH, H, W, device=DEV)  # scent, [channel, y, x]
@@ -286,6 +350,8 @@ class World:
         if STORMS:
             wind, zap = s.weather()
             zap &= s.alive
+        if VOLCANO:  # vents erupt, lava runs downhill and cools
+            s.volcanoes()
 
         # Eat: creatures sharing a cell split what is there.
         food = s.food.view(-1)
@@ -329,6 +395,11 @@ class World:
             sensors.append(s.terr_s[:, sy, sx].permute(1, 0, 2).reshape(N_MAX, -1))
         if STORMS:  # rain at each sense point -> [N, 3]
             sensors.append(s.rain[sy, sx])
+        if VOLCANO:  # glow of nearby lava at each sense point -> [N, 3]
+            if s.lava_busy:  # (no lava anywhere otherwise)
+                sensors.append(blur(s.lava, 3)[sy, sx].tanh())
+            else:
+                sensors.append(torch.zeros(N_MAX, len(SENSE_ANGLES), device=DEV))
         if DAYNIGHT:  # time of day -> [N, 1]
             sensors.append(torch.full((N_MAX, 1), light, device=DEV))
         x = torch.cat(sensors, 1)
@@ -337,6 +408,8 @@ class World:
         # Only living creatures think: the brain dominates step time, and most
         # slots are usually empty. Dead slots get zero output (they're inert).
         idx = s.alive.nonzero().squeeze(1)
+        if VOLCANO:  # read now: nonzero() has just synced, so this costs nothing
+            s.lava_busy = bool(s.busy_next)
         out = torch.zeros(N_MAX, N_OUT, device=DEV)
         out[idx], s.h[idx] = brain.think(s.genome[idx], s.loops[idx], x[idx], s.h[idx])
         turn = out[:, 0].tanh() * MAX_TURN
@@ -430,6 +503,10 @@ class World:
         if zap is not None:  # lightning kills outright; the body is left as meat
             s.alive &= ~zap
             s.struck += zap.sum()
+        if VOLCANO:  # lava burns whoever ends the step in it
+            cooked = was & (s.lava[ny.long() % H, nx.long() % W] > LAVA_KILL)
+            s.alive &= ~cooked
+            s.burned += cooked.sum()
         if PREDATION:  # the dead leave what they had as carrion
             left = (MEAT_DROP * s.energy.clamp(min=0) * (was & ~s.alive) * 1024).floor()
             s.meat += (
@@ -823,19 +900,27 @@ class World:
         jitter = torch.randn(STORM_N, 2, device=DEV) * s.storm_r[:, None] * 0.4
         return wind, s.strike((s.storm_pos + jitter) % s.size, fire)[cell]
 
+    @staticmethod
+    def discs(pt, r, on):
+        """Flat cell indices [S * (2R+1)^2] of the square patches round the points
+        pt [S, 2] (R = ceil(r)), and a matching float mask: 1 inside the disc of
+        radius r for the points where on [S] is set. index_add_ the mask into a
+        zero grid to paint the discs; no host sync, only the small patches."""
+        k = math.ceil(r)
+        o = torch.arange(-k, k + 1, device=DEV, dtype=torch.float)
+        ox, oy = o[None, :], o[:, None]
+        disc = (ox**2 + oy**2 <= r**2).view(-1)
+        c = pt.floor().long()
+        cx = (c[:, None, 0:1] + ox.long()) % W  # [S, 1, 2k+1]
+        cy = (c[:, None, 1:2] + oy.long()) % H  # [S, 2k+1, 1]
+        idx = (cy * W + cx).view(-1)  # [S * (2k+1)^2]
+        return idx, (disc[None] & on[:, None]).float().view(-1)
+
     def strike(s, pt, fire):
         """Lightning at the points pt [S, 2] where fire [S] is set: burns the food in
         the cells within STRIKE_R and returns that burnt mask [H * W] (whoever stands
         there dies this step). Touches only a small patch around each point."""
-        r = math.ceil(STRIKE_R)
-        o = torch.arange(-r, r + 1, device=DEV, dtype=torch.float)
-        ox, oy = o[None, :], o[:, None]
-        disc = (ox**2 + oy**2 <= STRIKE_R**2).view(-1)
-        c = pt.floor().long()
-        cx = (c[:, None, 0:1] + ox.long()) % W  # [S, 1, 2r+1]
-        cy = (c[:, None, 1:2] + oy.long()) % H  # [S, 2r+1, 1]
-        idx = (cy * W + cx).view(-1)  # [S * (2r+1)^2]
-        hit = (disc[None] & fire[:, None]).float().view(-1)
+        idx, hit = s.discs(pt, STRIKE_R, fire)
         burn = torch.zeros(H * W, device=DEV).index_add_(0, idx, hit) > 0
         s.food.view(-1).masked_fill_(burn, 0)
         s.bolt[:, :2] = torch.where(fire[:, None], pt, s.bolt[:, :2])
@@ -850,6 +935,86 @@ class World:
         s.storm_pos[i] = torch.tensor([x, y], device=DEV)
         s.storm_age[i] = 0.3 * s.storm_life[i]
         s.rain = s.rain_field()
+
+    def volcanoes(s):
+        """Advance the vents and the lava by one step. Dormant vents count down and
+        erupt; erupting ones pour LAVA_RATE out at the vent and may hurl a bomb that
+        splashes lava further off. Lava runs to lower neighbours (ground plus lava
+        height, walls stop it), cools a little into ash and new ground, and burns
+        the food it covers. Draws a fixed amount of RNG per step, never syncs, and
+        is order-independent (rolls, and lava amounts that are multiples of 1/1024).
+
+        The lava work costs a few ms, so it is skipped while s.lava_busy is False:
+        no lava anywhere and no vent erupting or due to. step() reads that flag at
+        its existing nonzero() sync; set it yourself after writing lava by hand."""
+        r = torch.rand(VOLCANO_N, 3, device=DEV)
+        throw = torch.randn(VOLCANO_N, 2, device=DEV) * BOMB_DIST * VOLCANO_R
+        s.vent_wait -= 1
+        s.vent_left = (s.vent_left - 1).clamp(min=0)
+        start = (s.vent_wait <= 0) & (s.vent_left <= 0)
+        length = ERUPT_STEPS * (0.5 + r[:, 0])
+        s.vent_left = torch.where(start, length, s.vent_left)
+        gap = length + VOLCANO_GAP * (0.5 + r[:, 1])
+        s.vent_wait = torch.where(start, gap, s.vent_wait)
+        on = s.vent_left > 0
+        s.ash *= ASH_DECAY
+        if s.lava_busy:
+            s.lava_step(r, throw, on)
+        # For the next step: is there lava, or a vent erupting or erupting next?
+        s.busy_next = (s.lava.amax() > 0) | on.any() | (s.vent_wait <= 1).any()
+
+    def lava_step(s, r, throw, on):
+        """Pour, flow, cool and burn: the grid-wide part of volcanoes()."""
+        # Pour at the vents, splash where bombs land (not on walls).
+        q = 1 / 1024
+        idx, disc = s.discs(s.vent_pos, 1.5, on)
+        new = torch.zeros(H * W, device=DEV).index_add_(
+            0,
+            idx,
+            disc * (round(LAVA_RATE / 9 / q) * q),  # spread over 9 cells
+        )
+        bomb = on & (r[:, 2] < BOMB_P)
+        idx, disc = s.discs((s.vent_pos + throw) % s.size, BOMB_R, bomb)
+        new.index_add_(0, idx, disc * (round(BOMB_LAVA / q) * q))
+        if TERRAIN:
+            new = new * s.open.view(-1)
+        lava = s.lava + new.view(H, W)
+
+        # Flow: a cell with lower 4-neighbours (ground plus lava) passes LAVA_FLOW of
+        # its lava on, split among them by slope ** LAVA_SPREAD, so streams pick
+        # out the valleys and pits fill until they spill. Rolls only: deterministic.
+        surf = s.elev + lava
+        if TERRAIN:
+            surf = surf + 1e3 * s.wall  # walls are cliffs lava never climbs
+        # Drops are scaled by the steepest before the power, so tiny slopes can't
+        # underflow: tot is at least 1 wherever anything flows, and mass is kept.
+        d = [(surf - surf.roll((-dy, -dx), (0, 1))).clamp(min=0) for dy, dx in NBRS4]
+        top = torch.maximum(torch.maximum(d[0], d[1]), torch.maximum(d[2], d[3]))
+        w = [(g / top.clamp(min=1e-30)) ** LAVA_SPREAD for g in d]
+        tot = sum(w[1:], w[0])
+        go = LAVA_FLOW * lava * (top > 0)
+        per = go / tot.clamp(min=1)
+        lava = sum(((g * per).roll(d, (0, 1)) for g, d in zip(w, NBRS4)), lava - go)
+
+        # Cool: each covered cell loses LAVA_COOL to rock per step (a crust, so
+        # thick flows run on while thin films set), and anything thinner than
+        # LAVA_MIN sets at once.
+        set_ = lava < LAVA_MIN + LAVA_COOL
+        rock = torch.where(set_, lava, LAVA_COOL)
+        s.lava = lava - rock
+        s.elev += rock
+        s.ash += rock
+        s.food *= s.lava < LAVA_KILL
+
+    def erupt(s, x, y):
+        """Key E: the vent nearest (x, y) erupts now (it keeps erupting if it was)."""
+        if not VOLCANO:
+            return
+        d = torus_delta(torch.tensor([x, y], device=DEV), s.vent_pos, s.size)
+        i = int(d.norm(dim=1).argmin())
+        s.vent_left[i] = max(float(s.vent_left[i]), ERUPT_STEPS)
+        s.vent_wait[i] = max(float(s.vent_wait[i]), ERUPT_STEPS + VOLCANO_GAP / 2)
+        s.lava_busy = True
 
     def tick_bolts(s):
         """Fade the lightning flashes by one frame (render only)."""
@@ -901,6 +1066,10 @@ class World:
         if STORMS:
             row["rain"] = float(s.rain.mean())
             row["struck"] = int(s.struck)
+        if VOLCANO:
+            row["erupting"] = int((s.vent_left > 0).sum())
+            row["lava"] = float(s.lava.sum())
+            row["burned"] = int(s.burned)
         if DAYNIGHT:
             row["light"] = light_at(s.t)
         row.update({f"loops_{k}": n for k, n in enumerate(hist.tolist(), 1)})

@@ -43,6 +43,27 @@ STRIKE_P = 0.05  # per step, chance a full-strength storm throws lightning
 STRIKE_R = 4.0  # lightning kills creatures and burns food within this many cells
 BOLT_FADE = 0.75  # per frame brightness kept by a lightning flash (render only)
 
+# ---- volcanoes (key E erupts the vent nearest the mouse) ----
+VOLCANO = 1  # vents erupt lava that flows downhill, kills and cools to fertile ash
+VOLCANO_N = 3  # vents, placed at reset on mountains of their own
+VOLCANO_R = 45.0  # cone radius in cells
+VOLCANO_H = 6.0  # cone height (lava thickness units); lava runs down its slopes
+VOLCANO_ROUGH = 1.5  # height of the bumpy ground that splits flows into fingers
+VOLCANO_GAP = 4000  # typical steps between a vent's eruptions (each 0.5-1.5x)
+ERUPT_STEPS = 250  # typical eruption length in steps (each 0.5-1.5x)
+LAVA_RATE = 6.0  # lava poured out at the vent per step while erupting
+LAVA_FLOW = 0.5  # per step, fraction of a cell's lava that runs on downhill
+LAVA_SPREAD = 4.0  # split between lower neighbours by slope ** this (high = rivers)
+LAVA_COOL = 0.001  # per step, lava thickness each covered cell loses to rock and ash
+LAVA_MIN = 0.005  # thinner lava than this sets at once
+LAVA_KILL = 0.05  # lava this thick burns food and kills whoever stands in it
+BOMB_P = 0.1  # per step, chance an erupting vent hurls a lava bomb
+BOMB_DIST = 0.9  # bombs land this many cone radii from the vent (std)
+BOMB_R = 3.0  # radius of the lava splash a bomb leaves
+BOMB_LAVA = 0.6  # lava thickness a bomb leaves
+ASH_FERT = 2.0  # ash multiplies fertility by up to 1 + this
+ASH_DECAY = 0.9995  # per step, fraction of ash kept
+
 # ---- display ----
 TRAIL_DECAY = 0.9  # per frame brightness kept by creature trails (0 = no trails)
 
@@ -167,8 +188,8 @@ def _derive():
     N_IN = 2 * len(SENSE_ANGLES) + 1 + len(SENSE_ANGLES) * (PHERO_CH + 2 * PREDATION)
     # then, if TERRAIN, wall x3 and poison x3
     N_IN += 2 * len(SENSE_ANGLES) * TERRAIN
-    # then, if STORMS, rain x3
-    N_IN += len(SENSE_ANGLES) * STORMS
+    # then, if STORMS, rain x3; then, if VOLCANO, heat x3
+    N_IN += len(SENSE_ANGLES) * (STORMS + VOLCANO)
     # then, if DAYNIGHT, the light level (always the last column)
     N_IN += DAYNIGHT
     # turn, speed, one deposit per pheromone channel, then attack if PREDATION,
@@ -218,6 +239,7 @@ SHAPE_KEYS = {
     "H",
     "PHERO_CH",
     "STORM_N",
+    "VOLCANO_N",
 }
 
 

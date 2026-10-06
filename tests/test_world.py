@@ -642,7 +642,9 @@ def test_save_load_continues_identically(tmp_path):
     assert w2.t == 15 and w2.plague_left > 0 and w2.trail is None
     got = run_state(w2, 10)
     assert w2.census() == census
-    want.pop("trail")  # render-only, not saved
+    for k in World.TRANSIENT:  # render-only, not saved
+        want.pop(k, None)
+        got.pop(k, None)
     assert got.keys() == want.keys()
     for k in want:
         assert torch.equal(got[k], want[k]), k
@@ -1118,7 +1120,7 @@ def test_rain_speeds_regrowth(monkeypatch, no_wander):
     assert gains[1] == pytest.approx(gains[0] * (1 + config.STORM_GROWTH), rel=0.05)
 
 
-def test_rain_sensor_sits_before_the_light_column(monkeypatch, no_wander):
+def test_rain_sensor_sits_before_heat_and_light(monkeypatch, no_wander):
     if not config.STORMS:
         pytest.skip("storms off")
     w = _storm_world()
@@ -1126,7 +1128,7 @@ def test_rain_sensor_sits_before_the_light_column(monkeypatch, no_wander):
     w.alive[0] = True
     w.pos[0] = torch.tensor([300.5, 300.5], device=DEV)
     x = _first_input(monkeypatch, w)
-    end = config.N_IN - config.DAYNIGHT
+    end = config.N_IN - config.DAYNIGHT - 3 * config.VOLCANO  # heat comes between
     rain = x[0, end - 3 : end]
     assert (rain > 0.9).all() and (rain <= 1).all()
 
@@ -1169,3 +1171,185 @@ def test_summon_storm_and_bolts_are_transient(tmp_path):
     assert lines == bolt_lines(10.0, 20.0, 40.0, seed=3)  # same strike, same shape
     assert len(lines) >= 4 and all(len(p) >= 2 for p in lines)
     assert sum(p[0] == (10.0, 20.0) for p in lines) == 4  # four arms from the strike
+
+
+# ---- volcanoes ----
+
+
+def _volcano_world(n=0):
+    """A dormant world with open, flat ground and n zero-brained creatures on
+    (50.5, 50.5): no food, no storms."""
+    w = _arena(n)
+    w.vent_wait[:] = 1e9
+    w.vent_left[:] = 0
+    w.elev.zero_()
+    w.lava.zero_()
+    w.ash.zero_()
+    w.lava_busy = True
+    return w
+
+
+@pytest.fixture
+def no_cooling(monkeypatch):
+    monkeypatch.setattr(world, "LAVA_COOL", 0.0)
+    monkeypatch.setattr(world, "LAVA_MIN", 0.0)
+
+
+def test_lava_runs_downhill_and_is_conserved(no_cooling):
+    w = _volcano_world()
+    w.elev += torch.arange(W, device=DEV).float()[None] * 0.1  # rises to the east
+    w.lava[100, 400] = 2.0
+    for _ in range(30):
+        w.volcanoes()
+    assert float(w.lava.sum()) == pytest.approx(2.0, rel=1e-4)
+    xs = torch.arange(W, device=DEV).float()
+    assert float((w.lava.sum(0) * xs).sum() / w.lava.sum()) < 390  # moved west
+    assert float(w.lava[100, 401:].sum()) < 1e-3  # never uphill
+
+
+def test_lava_fills_a_pit_then_spills(no_cooling):
+    w = _volcano_world()
+    w.elev.fill_(1.0)
+    w.elev[200:203, 200:203] = 0.0  # a 3x3 pit, depth 1
+    w.lava[201, 201] = 4.0  # 9 cells x depth 1 = 9 units hold; 4 stay put
+    for _ in range(200):
+        w.volcanoes()
+    assert float(w.lava[200:203, 200:203].sum()) == pytest.approx(4.0, rel=1e-3)
+    w.lava[201, 201] += 18.0  # now it overflows the rim
+    for _ in range(200):
+        w.volcanoes()
+    assert float(w.lava[200:203, 200:203].sum()) < 15
+    assert float(w.lava.sum()) == pytest.approx(22.0, rel=1e-4)
+
+
+def test_walls_hold_lava_back(no_cooling):
+    if not config.TERRAIN:
+        pytest.skip("terrain off")
+    w = _volcano_world()
+    w.wall[:, 300] = True
+    w.terrain_maps()
+    w.elev += torch.arange(W, device=DEV).float().flip(0)[None] * 0.1  # falls east
+    w.lava[100, 290] = 3.0
+    for _ in range(100):
+        w.volcanoes()
+    assert float(w.lava[:, 300:].sum()) == 0
+    assert float(w.lava.sum()) == pytest.approx(3.0, rel=1e-4)
+
+
+def test_lava_cools_to_ash_and_rock_which_feed_the_soil():
+    w = _volcano_world()
+    w.elev.fill_(5.0)
+    w.lava[300:310, 300:310] = 0.2
+    fert_before = w.fert[305, 305].clone()
+    for _ in range(400):
+        w.volcanoes()
+    assert float(w.lava.sum()) == 0
+    assert float(w.ash.sum()) > 15  # the 20 units, less ash decay
+    assert float(w.elev.max()) > 5.0  # new ground
+    w.update_fert()
+    assert float(w.fert[305, 305]) > float(fert_before)
+    w.step()
+    assert w.lava_busy is False  # all cool: the lava work is skipped now
+
+
+def test_eruption_pours_lava_kills_burns_and_leaves_meat():
+    w = _volcano_world(2)
+    w.vent_pos[0] = torch.tensor([50.5, 50.5], device=DEV)  # creature 0 is on it
+    w.pos[1] = 400.5
+    w.food.fill_(0.5)
+    w.vent_wait[0] = 1  # erupts on the next step
+    w.step()
+    assert float(w.vent_left[0]) > 0 and float(w.vent_wait[0]) > w.vent_left[0]
+    assert float(w.lava[49:52, 49:52].min()) > config.LAVA_KILL
+    assert not bool(w.alive[0]) and bool(w.alive[1])
+    assert int(w.burned) == 1
+    assert float(w.food[50, 50]) == 0 and float(w.fert[50, 50]) == 0
+    if config.PREDATION:
+        assert float(w.meat[50, 50]) > 0
+    c = w.census()
+    assert c["erupting"] >= 1 and c["burned"] == 1 and c["lava"] > 0
+
+
+def test_erupt_wakes_the_nearest_vent():
+    w = _volcano_world()
+    w.lava_busy = False
+    w.vent_pos[:] = torch.tensor([[100.0, 100.0], [700.0, 700.0], [400.0, 50.0]])[
+        : config.VOLCANO_N
+    ].to(DEV)
+    w.erupt(760.0, 760.0)  # nearest across the wrap
+    assert float(w.vent_left[1]) == config.ERUPT_STEPS and w.lava_busy
+    assert float(w.vent_left[0]) == 0
+    w.volcanoes()
+    assert float(w.lava[698:703, 698:703].sum()) > 0
+
+
+def test_volcano_rng_is_fixed_per_step():
+    """Eruptions and bombs never change how much RNG a step draws."""
+    w = _volcano_world()
+    torch.manual_seed(3)
+    w.volcanoes()
+    a = torch.rand(1, device=DEV)
+    w.vent_wait[:] = 0  # all erupt, bombs fly
+    torch.manual_seed(3)
+    w.volcanoes()
+    assert torch.equal(torch.rand(1, device=DEV), a)
+
+
+def test_vents_sit_on_open_cones():
+    w = make_world()
+    for x, y in w.vent_pos.long().tolist():
+        assert not bool(w.wall[y, x])
+        assert float(w.elev[y, x]) > config.VOLCANO_H * 0.9
+    assert int(w.vent_wait.argmin()) == 0  # the first vent wakes early
+
+
+def test_heat_sensor_sits_before_the_light_column(monkeypatch):
+    w = _volcano_world()
+    w.alive[0] = True
+    w.pos[0] = torch.tensor([300.5, 300.5], device=DEV)
+    w.heading[0] = 0.0
+    w.lava[290:311, 290:340] = 2.0  # ahead and all around
+    w.elev.fill_(100.0)
+    w.elev[290:311, 290:340] = 0.0  # a basin, so it stays put this step
+    x = _first_input(monkeypatch, w)
+    end = config.N_IN - config.DAYNIGHT
+    heat = x[0, end - 3 : end]
+    assert (heat > 0.9).all() and (heat <= 1).all()
+    w = _volcano_world()
+    w.alive[0] = True
+    w.lava_busy = False  # no lava: the sensor reads zero without the blur
+    assert float(_first_input(monkeypatch, w)[0, end - 3 : end].abs().sum()) == 0
+
+
+def test_volcano_toggles_n_in(monkeypatch):
+    saved = (config.N_IN, config.G)
+    try:
+        monkeypatch.setattr(config, "VOLCANO", 0)
+        config._derive()
+        off = config.N_IN
+        monkeypatch.setattr(config, "VOLCANO", 1)
+        config._derive()
+        assert config.N_IN == off + len(config.SENSE_ANGLES)
+    finally:
+        monkeypatch.undo()
+        config._derive()
+    assert (config.N_IN, config.G) == saved
+
+
+def test_volcano_render_and_vents(tmp_path):
+    from alife.render import plume, render, vents
+
+    w = make_world()
+    w.erupt(*w.vent_pos[0].tolist())
+    for _ in range(5):
+        w.step()
+    assert render(w, 0, True).shape == (W, H, 3)
+    assert render(w, 0, False).shape == (W, H, 3)
+    v = vents(w)
+    assert len(v) == config.VOLCANO_N and v[0][2] is True
+    x, y = (int(c) for c in w.vent_pos[0].tolist())
+    p = plume(w)
+    assert float(p[y, x]) > 0.1 and float(p.max()) <= 1
+    w.save(tmp_path / "w.alife")
+    w2 = World.load(tmp_path / "w.alife")
+    assert torch.equal(w2.lava, w.lava) and w2.lava_busy == w.lava_busy

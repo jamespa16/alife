@@ -32,6 +32,11 @@ Roaming cyclones (`STORM_N` slots) form, drift, peak and die out, then re-form e
 - Touches: `World.weather()` / `strike()` at the start of `step()`, the move (wind), death (lightning), regrowth (rain), `N_IN` += 3 before the light column, `render.storm_layer`, `run_window` bolts.
 - Watch: do creatures evolve to follow storms (food) or avoid the eye (lightning, being blown into poison)? Does lightning meat help carnivores? Next: let the wind carry pheromones.
 
+## Volcanoes (M) ✅
+Vents on their own cones erupt every few thousand steps. Lava pours out and runs down the valleys of a rough height map as branching rivers, pooling and spilling, with lava bombs splashing further off. It burns food and kills whatever it touches (leaving meat), then cools into new ground and ash that makes the land extra fertile for a long while: a boom after the bust. A heat sensor lets brains learn to keep clear (or to follow the boom). Key E erupts the vent nearest the mouse; a new eruption sends out a shockwave and shakes the screen. Rendered as rocky hill-shaded cones with craters, glowing lava with bloom (visible at night) and smoke plumes lit from below.
+- Touches: `World.make_volcanoes()` / `volcanoes()` / `erupt()`, `update_fert` (ash, lava), death (lava), `N_IN` += 3 before the light column, `render.lava_rgb` / `plume` / `hillshade`, `run_window` (rings, shake).
+- Watch: do populations crowd the fertile ash fields between eruptions, and does the heat sensor get used? Does the slow `elev` build-up from cooled lava send later flows down new paths? Next: let lava light fires that spread through dense food.
+
 ## Suggested order
 
 1. Bloom and action visuals: quick, and makes everything after it look better.

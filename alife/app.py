@@ -8,6 +8,7 @@ import argparse
 import contextlib
 import csv
 import math
+import random
 import sys
 import time
 
@@ -148,12 +149,14 @@ def run_window(world, steps, log, save=None, save_every=None, slog=None):
         STRIKE_R,
         TICK_LEN,
         TICK_ZOOM,
+        VOLCANO,
+        VOLCANO_R,
         H,
         W,
     )
     from .hud import draw_hud, make_hud
     from .panel import Inspector, View, draw_panel, make_panel
-    from .render import bolt_lines, bolts, heading_ticks, render
+    from .render import bolt_lines, bolts, heading_ticks, render, vents
     from .tree import History, draw_tree, hit_test, make_tree
 
     slog = slog or SpeciesLog()
@@ -174,6 +177,7 @@ def run_window(world, steps, log, save=None, save_every=None, slog=None):
     hud, font = make_hud()
     panel, pfont = make_panel()
     view, insp, follow = View(), Inspector(), False
+    erupting, shake = [], 0.0  # vents erupting last frame; screen shake amplitude
 
     running = True
     while running:
@@ -230,6 +234,8 @@ def run_window(world, steps, log, save=None, save_every=None, slog=None):
                     world.plague()
                 elif e.key == pygame.K_w:
                     world.summon_storm(*view.to_world(*pygame.mouse.get_pos()))
+                elif e.key == pygame.K_e:
+                    world.erupt(*view.to_world(*pygame.mouse.get_pos()))
                 elif e.key == pygame.K_h:
                     show_hud = not show_hud
                 elif e.key == pygame.K_b:
@@ -266,9 +272,20 @@ def run_window(world, steps, log, save=None, save_every=None, slog=None):
         if follow and insp.data is not None:
             view.center_on(*insp.data["pos"])
 
+        if VOLCANO:  # a new eruption sends out a shockwave and shakes the screen
+            vs = vents(world)
+            for (vx, vy, on), was in zip(vs, erupting or [v[2] for v in vs]):
+                if on and not was:
+                    world.rings.append([vx, vy, 0, 2 * VOLCANO_R])
+                    shake = 12.0
+            erupting = [v[2] for v in vs]
         pygame.surfarray.blit_array(frame, render(world, mode, fx, tree_sel))
         ox, oy, dw, dh = view.dest()
-        if (dw, dh) != screen.get_size():
+        if fx and shake > 0.5:
+            ox += round(random.uniform(-shake, shake))
+            oy += round(random.uniform(-shake, shake))
+        shake *= 0.85
+        if (dw, dh) != screen.get_size() or shake > 0.5:
             screen.fill((0, 0, 0))  # letterbox bars
         if view.zoom == 1 and (dw, dh) == (W, H):
             screen.blit(frame, (ox, oy))
