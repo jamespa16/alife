@@ -81,6 +81,7 @@ RING_FRAMES = 40  # frames a meteor shockwave takes to expand and fade
 HUD_W = 260  # overlay size in pixels (render only)
 HUD_H = 240
 HUD_HISTORY = 240  # census samples kept (one per 0.5 s)
+CLOCK_SIZE = 72  # day/night clock dial diameter in pixels, shown with the HUD
 
 # ---- disasters (keys M, F, P) ----
 METEOR_R = 60.0  # radius of the meteor crater

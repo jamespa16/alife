@@ -8,7 +8,7 @@ import pygame
 import pytest
 
 from alife.config import HUD_H, HUD_W, K_MAX
-from alife.hud import draw_hud, make_hud
+from alife.hud import draw_clock, draw_hud, make_clock, make_hud
 
 
 def row(t, extra=True):
@@ -58,3 +58,13 @@ def test_make_hud_scales(scale):
     assert surf.get_size() == (round(HUD_W * scale), round(HUD_H * scale))
     draw_hud(surf, [row(t, True) for t in range(50)], font)
     assert painted(surf)
+
+
+@pytest.mark.parametrize("scale", [0.75, 2.5])
+@pytest.mark.parametrize("t", [0, 150, 450, 599, 12345])
+def test_draw_clock(t, scale):
+    surf = make_clock(scale)
+    _, font = make_hud(scale)
+    draw_clock(surf, t, font)
+    assert painted(surf)
+    draw_clock(surf, t, None)  # and without a font

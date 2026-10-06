@@ -140,6 +140,7 @@ def run_window(world, steps, log, save=None, save_every=None, slog=None):
     import pygame
 
     from .config import (
+        DAYNIGHT,
         HUD_HISTORY,
         INSPECT_W,
         PICK_RADIUS,
@@ -154,7 +155,7 @@ def run_window(world, steps, log, save=None, save_every=None, slog=None):
         H,
         W,
     )
-    from .hud import draw_hud, make_hud
+    from .hud import draw_clock, draw_hud, make_clock, make_hud
     from .panel import Inspector, View, draw_panel, make_panel
     from .render import bolt_lines, bolts, heading_ticks, render, vents
     from .tree import History, draw_tree, hit_test, make_tree
@@ -175,6 +176,7 @@ def run_window(world, steps, log, save=None, save_every=None, slog=None):
     tree_sel = None  # species highlighted on the map, picked in the tree
     tree_rect = pygame.Rect(0, 0, 0, 0)
     hud, font = make_hud()
+    clock = make_clock()
     panel, pfont = make_panel()
     view, insp, follow = View(), Inspector(), False
     erupting, shake = [], 0.0  # vents erupting last frame; screen shake amplitude
@@ -188,6 +190,7 @@ def run_window(world, steps, log, save=None, save_every=None, slog=None):
                 screen = pygame.display.get_surface()
                 view.resize(*screen.get_size())
                 hud, font = make_hud(max(view.scale, 0.75))  # stays readable
+                clock = make_clock(max(view.scale, 0.75))
                 draw_hud(hud, rows, font)
             elif (
                 e.type == pygame.MOUSEBUTTONDOWN
@@ -323,6 +326,10 @@ def run_window(world, steps, log, save=None, save_every=None, slog=None):
             world.tick_bolts()
         if show_hud:
             screen.blit(hud, (0, 0))
+            if DAYNIGHT:  # top right, left of the inspector panel
+                draw_clock(clock, world.t, font)
+                right = screen.get_width() - (INSPECT_W if insp.data is not None else 0)
+                screen.blit(clock, (right - clock.get_width(), 0))
         if insp.data is not None:
             sx, sy = view.to_screen(*insp.data["pos"])
             color = (255, 90, 90) if insp.dead else (255, 255, 255)
