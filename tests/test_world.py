@@ -881,9 +881,9 @@ def _first_input(monkeypatch, w):
     seen = {}
     orig = world.brain.think
 
-    def spy(g, loops, x, h):
+    def spy(g, loops, x, h, **kw):
         seen["x"] = x.clone()
-        return orig(g, loops, x, h)
+        return orig(g, loops, x, h, **kw)
 
     monkeypatch.setattr(world.brain, "think", spy)
     w.step()

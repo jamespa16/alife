@@ -24,6 +24,7 @@ from .config import (
     BOMB_LAVA,
     BOMB_P,
     BOMB_R,
+    COMPILE,
     DAY_PERIOD,
     DAYNIGHT,
     DEV,
@@ -57,7 +58,6 @@ from .config import (
     N_HID,
     N_INIT,
     N_MAX,
-    N_OUT,
     NIGHT_GROWTH,
     NIGHT_SENSE,
     PHERO_CH,
@@ -157,6 +157,56 @@ def torus_delta(p, c, size):
     """Shortest wrapped offset p - c on the torus (any shapes that broadcast to [..., 2])."""
     half = size / 2
     return (p - c + half) % size - half
+
+
+def compiled(fn):
+    """fn under torch.compile, which fuses a chain of elementwise grid ops into a
+    few kernels (the lava flow: 3 ms to 0.3 on MPS). Runs stay reproducible per
+    seed, but differ from COMPILE=0 runs in the last bits (x ** 4 compiles to
+    multiplies, say), and so drift apart. Falls back to eager, with a warning, if
+    this backend can't compile. Pass tensors, not changing Python numbers: shapes
+    are static, so a new number means a recompile."""
+    if not COMPILE:
+        return fn
+    fast = torch.compile(fn, dynamic=False)
+
+    def run(*args):
+        nonlocal fast
+        try:
+            return fast(*args)
+        except Exception as e:  # noqa: BLE001 (no toolchain, unsupported backend...)
+            warnings.warn(f"torch.compile failed, {fn.__name__} runs eagerly: {e}")
+            fast = fn
+            return fn(*args)
+
+    return run
+
+
+@compiled
+def flow_and_cool(lava, elev, wall):
+    """One step of lava physics on the grid; returns (lava, rock set this step).
+
+    Flow: a cell with lower 4-neighbours (ground plus lava) passes LAVA_FLOW of
+    its lava on, split among them by slope ** LAVA_SPREAD, so streams pick out
+    the valleys and pits fill until they spill. Rolls only: deterministic.
+    Cool: each covered cell loses LAVA_COOL to rock per step (a crust, so thick
+    flows run on while thin films set), and anything thinner than LAVA_MIN sets
+    at once."""
+    surf = elev + lava
+    if TERRAIN:
+        surf = surf + 1e3 * wall  # walls are cliffs lava never climbs
+    # Drops are scaled by the steepest before the power, so tiny slopes can't
+    # underflow: tot is at least 1 wherever anything flows, and mass is kept.
+    d = [(surf - surf.roll((-dy, -dx), (0, 1))).clamp(min=0) for dy, dx in NBRS4]
+    top = torch.maximum(torch.maximum(d[0], d[1]), torch.maximum(d[2], d[3]))
+    w = [(g / top.clamp(min=1e-30)) ** LAVA_SPREAD for g in d]
+    tot = sum(w[1:], w[0])
+    go = LAVA_FLOW * lava * (top > 0)
+    per = go / tot.clamp(min=1)
+    lava = sum(((g * per).roll(d, (0, 1)) for g, d in zip(w, NBRS4)), lava - go)
+    set_ = lava < LAVA_MIN + LAVA_COOL
+    rock = torch.where(set_, lava, LAVA_COOL)
+    return lava - rock, rock
 
 
 def _device_module():
@@ -342,29 +392,50 @@ class World:
 
     @torch.no_grad()
     def step(s):
-        alive_f = s.alive.float()
-        cx = s.pos[:, 0].long() % W
-        cy = s.pos[:, 1].long() % H
+        # Per-creature work runs on a batch of slots, not on all N_MAX (mostly
+        # empty): the living first, padded with dead slots to a bucket size (see
+        # bucket()). Padding is dead, so alive_f masks it out as before. Results go
+        # back by index before reproduce(); slots outside the batch are dead and
+        # keep their last values. This is the step's one host sync; the volcano
+        # flag rides along with it.
+        n_live, busy = torch.stack([s.alive.sum(), s.busy_next.long()]).tolist()
+        if VOLCANO:
+            s.lava_busy = bool(busy)
+        idx = first_slots(s.alive, bucket(n_live))
+        n = len(idx)
+        alive = s.alive[idx]
+        alive_f = alive.float()
+        pos = s.pos.index_select(0, idx)
+        energy = s.energy[idx]
+        body = s.body.index_select(0, idx)
+        diet = s.diet[idx]
+        loops = s.loops[idx]
+        cx = pos[:, 0].long() % W
+        cy = pos[:, 1].long() % H
         cell = cy * W + cx
         count = torch.zeros(H * W, device=DEV).scatter_add_(0, cell, alive_f)
 
         # Plague: sick creatures infect others in their cell, and may recover.
+        # (The draws stay N_MAX long, so the RNG stream doesn't depend on the batch.)
         if s.plague_left > 0:
+            sick = s.sick[idx]
             sick_n = torch.zeros(H * W, device=DEV).scatter_add_(
-                0, cell, (s.sick & s.alive).float()
+                0, cell, (sick & alive).float()
             )
-            r = torch.rand(N_MAX, device=DEV)
+            r = torch.rand(N_MAX, device=DEV)[idx]
             catch = (sick_n[cell] > 0) & (r < PLAGUE_SPREAD)
-            s.sick = (s.sick | catch) & (torch.rand(N_MAX, device=DEV) > PLAGUE_RECOVER)
+            keep = torch.rand(N_MAX, device=DEV)[idx] > PLAGUE_RECOVER
+            s.sick.index_copy_(0, idx, (sick | catch) & keep)
             s.plague_left -= 1
             if s.plague_left == 0:
                 s.sick[:] = False
+        sick = s.sick[idx]
 
         # Weather: storms drift, rain falls, wind swirls, lightning strikes.
         wind = zap = None
         if STORMS:
-            wind, zap = s.weather()
-            zap &= s.alive
+            wind, zap = s.weather(cell)
+            zap &= alive
         if VOLCANO:  # vents erupt, lava runs downhill and cools
             s.volcanoes()
 
@@ -375,10 +446,10 @@ class World:
             # Plants feed herbivores (1 - diet), carrion feeds carnivores (diet); an
             # eater only takes what it can digest. Meat bites are quantised and summed
             # into an empty grid first so the unordered scatter_add_ is reproducible.
-            bite = (bite * (1 - s.diet) * 1024).floor() / 1024
+            bite = (bite * (1 - diet) * 1024).floor() / 1024
             meat = s.meat.view(-1)
             mbite = (meat[cell] / count[cell].clamp(min=1)).clamp(max=MEAT_EAT_RATE)
-            mbite = (mbite * s.diet * alive_f * 1024).floor() / 1024
+            mbite = (mbite * diet * alive_f * 1024).floor() / 1024
             taken = torch.zeros(H * W, device=DEV).scatter_add_(0, cell, mbite)
             meat.sub_(taken).clamp_(min=0)
             eaten = torch.zeros(H * W, device=DEV).scatter_add_(0, cell, bite)
@@ -388,56 +459,61 @@ class World:
             food.scatter_add_(0, cell, -bite)
             food.clamp_(min=0)
 
-        # Sense: food and crowding at three points ahead, plus own energy.
-        food_s = blur(s.food)
-        dens_s = blur(count.view(H, W))
-        ang = s.heading[:, None] + s.sense_a[None]
-        reach = SENSE_DIST * s.body[:, 2:3]  # sensing range gene
+        # Sense: food and crowding at three points ahead, plus own energy. The grids
+        # are blurred in one stacked call (a stack costs about the same as one grid).
+        grids = [s.food, count.view(H, W)]
+        if PREDATION:  # carrion and last step's aggression
+            grids += [s.meat, s.aggr]
+        heading = s.heading[idx]
+        ang = heading[:, None] + s.sense_a[None]
+        reach = SENSE_DIST * body[:, 2:3]  # sensing range gene
         if DAYNIGHT:  # night shortens sight
             light = light_at(s.t)
             reach = reach * (1 - NIGHT_SENSE * (1 - light))
-        sx = (s.pos[:, 0:1] + reach * ang.cos()).floor().long() % W
-        sy = (s.pos[:, 1:2] + reach * ang.sin()).floor().long() % H
-        # To add a sensor group: append [N, k] here and bump N_IN in config.
-        sensors = [food_s[sy, sx], dens_s[sy, sx], (s.energy / REPRO_E)[:, None]]
-        if PHERO_CH:  # scent per channel at each sense point -> [N, 3 * PHERO_CH]
-            smell = s.phero[:, sy, sx].tanh()  # [C, N, 3]
-            sensors.append(smell.permute(1, 0, 2).reshape(N_MAX, -1))
-        if PREDATION:  # carrion and last step's aggression at each sense point
-            sensors.append(blur(s.meat)[sy, sx].tanh())
-            sensors.append(blur(s.aggr)[sy, sx].tanh())
-        if TERRAIN:  # wall and poison at each sense point -> [N, 6]
-            sensors.append(s.terr_s[:, sy, sx].permute(1, 0, 2).reshape(N_MAX, -1))
-        if STORMS:  # rain at each sense point -> [N, 3]
+        sx = (pos[:, 0:1] + reach * ang.cos()).floor().long() % W
+        sy = (pos[:, 1:2] + reach * ang.sin()).floor().long() % H
+        near = blur(torch.stack(grids))[:, sy, sx]  # [len(grids), n, 3]
+        # To add a sensor group: append [n, k] here and bump N_IN in config.
+        sensors = [near[0], near[1], (energy / REPRO_E)[:, None]]
+        if PHERO_CH:  # scent per channel at each sense point -> [n, 3 * PHERO_CH]
+            smell = s.phero[:, sy, sx].tanh()  # [C, n, 3]
+            sensors.append(smell.permute(1, 0, 2).flatten(1))
+        if PREDATION:  # carrion and aggression at each sense point
+            sensors += [near[2].tanh(), near[3].tanh()]
+        if TERRAIN:  # wall and poison at each sense point -> [n, 6]
+            sensors.append(s.terr_s[:, sy, sx].permute(1, 0, 2).flatten(1))
+        if STORMS:  # rain at each sense point -> [n, 3]
             sensors.append(s.rain[sy, sx])
-        if VOLCANO:  # glow of nearby lava at each sense point -> [N, 3]
+        if VOLCANO:  # glow of nearby lava at each sense point -> [n, 3]
             if s.lava_busy:  # (no lava anywhere otherwise)
                 sensors.append(blur(s.lava, 3)[sy, sx].tanh())
             else:
-                sensors.append(torch.zeros(N_MAX, len(SENSE_ANGLES), device=DEV))
-        if DAYNIGHT:  # time of day -> [N, 1]
-            sensors.append(torch.full((N_MAX, 1), light, device=DEV))
+                sensors.append(torch.zeros(n, len(SENSE_ANGLES), device=DEV))
+        if DAYNIGHT:  # time of day -> [n, 1]
+            sensors.append(torch.full((n, 1), light, device=DEV))
         x = torch.cat(sensors, 1)
 
-        # Act.
-        # Only living creatures think: the brain dominates step time, and most
-        # slots are usually empty. Dead slots get zero output (they're inert).
-        # The batch is padded with dead slots to a bucket size (see bucket()); they
-        # get 0 loops, so their h is left alone, and their output is masked.
-        idx = first_slots(s.alive, bucket(int(s.alive.sum())))
-        if VOLCANO:  # read now: the sum has just synced, so this costs nothing
-            s.lava_busy = bool(s.busy_next)
-        live = s.alive[idx]
-        loops = torch.where(live, s.loops[idx], 0)
-        o, s.h[idx] = brain.think(s.genome[idx], loops, x[idx], s.h[idx])
-        out = torch.zeros(N_MAX, N_OUT, device=DEV)
-        out[idx] = o * live[:, None]
+        # Act. Padding gets 0 loops, so its h is left alone, and its output is masked.
+        # The brain sees the batch most loops first, so each pass runs on a shrinking
+        # prefix (see brain.think); that order is folded into the genome gather.
+        think_loops = torch.where(alive, loops, 0)
+        order = think_loops.argsort(descending=True, stable=True)
+        slots = idx[order]
+        o, h = brain.think(
+            s.genome.index_select(0, slots),
+            think_loops[order],
+            x[order],
+            s.h[slots],
+            pad=bucket,
+        )
+        s.h.index_copy_(0, slots, h)
+        out = torch.empty_like(o).index_copy_(0, order, o) * alive[:, None]
         turn = out[:, 0].tanh() * MAX_TURN
-        speed = out[:, 1].sigmoid() * MAX_SPEED * s.body[:, 1]
+        speed = out[:, 1].sigmoid() * MAX_SPEED * body[:, 1]
         # To add an output: it is column 2 + PHERO_CH + ...; bump N_OUT in config.
-        s.heading = (s.heading + turn) % TAU
-        ox, oy = s.pos[:, 0], s.pos[:, 1]
-        dx, dy = speed * s.heading.cos(), speed * s.heading.sin()
+        heading = (heading + turn) % TAU
+        ox, oy = pos[:, 0], pos[:, 1]
+        dx, dy = speed * heading.cos(), speed * heading.sin()
         if wind is not None:  # storms push creatures around their eye
             dx, dy = dx + wind[:, 0], dy + wind[:, 1]
         nx, ny = (ox + dx) % W, (oy + dy) % H
@@ -453,7 +529,8 @@ class World:
                 torch.where(hit, torch.where(x_ok, nx, ox), nx),
                 torch.where(hit, torch.where(x_ok, oy, torch.where(y_ok, ny, oy)), ny),
             )
-        s.pos[:, 0], s.pos[:, 1] = nx, ny
+        s.heading.index_copy_(0, idx, heading)
+        s.pos.index_copy_(0, idx, torch.stack([nx, ny], 1))
 
         # Predation: attackers take energy from the other creatures in their cell
         # (the cell they sensed in) and digest it by diet. Amounts are multiples of
@@ -463,30 +540,31 @@ class World:
             atk = (out[:, 2 + PHERO_CH] - ATTACK_BIAS).sigmoid() * alive_f
             # Size is muscle: attack power is strength x size, and a big victim takes
             # proportionally less of it (sizes are all 1 when BODY is off).
-            atk = (atk * s.body[:, 0] * 1024).round() / 1024
+            atk = (atk * body[:, 0] * 1024).round() / 1024
             a_cell = torch.zeros(H * W, device=DEV).scatter_add_(0, cell, atk)
-            loss = ATTACK_RATE * (a_cell[cell] - atk) / s.body[:, 0] * alive_f
-            loss = (loss.minimum(s.energy.clamp(min=0)) * 1024).floor() / 1024
+            loss = ATTACK_RATE * (a_cell[cell] - atk) / body[:, 0] * alive_f
+            loss = (loss.minimum(energy.clamp(min=0)) * 1024).floor() / 1024
             stolen = torch.zeros(H * W, device=DEV).scatter_add_(0, cell, loss)
             share = atk / a_cell[cell].clamp(min=1e-6)
-            s.energy += stolen[cell] * share * s.diet - loss
+            energy = energy + (stolen[cell] * share * diet - loss)
             s.aggr = a_cell.view(H, W)
-            s.atk_vis = atk  # render-only: no sync, no RNG
+            # Render-only: no sync, no RNG.
+            s.atk_vis = torch.zeros(N_MAX, device=DEV).index_copy_(0, idx, atk)
 
         # Sharing: a giver splits its gift equally among the other creatures in its
         # cell. Each recipient's share is rounded down to a multiple of 1/1024 and the
         # giver pays only what is delivered (plus overhead), so energy is conserved
         # and the unordered scatter_add_ sums exactly. Alone in a cell: no gift, no cost.
-        gift = None
         if SHARE:
             others = (count[cell] - 1).clamp(min=0) * alive_f
             want = (out[:, -1] - GIVE_BIAS).sigmoid() * GIVE_RATE
-            want = want.minimum((s.energy - GIVE_FLOOR).clamp(min=0))
+            want = want.minimum((energy - GIVE_FLOOR).clamp(min=0))
             per = (want / others.clamp(min=1) * 1024).floor() / 1024 * (others > 0)
             sent = torch.zeros(H * W, device=DEV).scatter_add_(0, cell, per * alive_f)
             gift = (sent[cell] - per * alive_f) * (others > 0)  # others' shares, exact
-            s.gave = per * others
-            s.energy += gift - s.gave * (1 + GIVE_COST)
+            gave = per * others
+            s.gave.index_copy_(0, idx, gave)
+            energy = energy + (gift - gave * (1 + GIVE_COST))
 
         # Pheromones: drop scent where the creature stood when it sensed.
         drop = None
@@ -502,38 +580,40 @@ class World:
             s.phero += new.view(PHERO_CH, H, W)
 
         # Metabolism and death.
-        s.energy += bite - (BASE_COST + MOVE_COST * speed + THINK_COST * s.loops)
+        energy = energy + (bite - (BASE_COST + MOVE_COST * speed + THINK_COST * loops))
         if drop is not None:
-            s.energy -= PHERO_COST * drop.sum(0)
+            energy = energy - PHERO_COST * drop.sum(0)
         if atk is not None:
-            s.energy -= ATTACK_COST * atk
-        s.energy -= PLAGUE_DRAIN * s.sick
+            energy = energy - ATTACK_COST * atk
+        energy = energy - PLAGUE_DRAIN * sick
         if BODY:  # bigger, faster, sharper-eyed bodies cost more to run
-            b = s.body
-            s.energy -= (
+            b = body
+            energy = energy - (
                 SIZE_COST * b[:, 0] + SPEED_COST * b[:, 1] + SENSE_COST * b[:, 2]
             )
+        new_cell = (ny.long() % H) * W + nx.long() % W
         if TERRAIN:  # poison drains whoever stands in it
-            s.energy -= (
-                POISON_DRAIN * s.poison_flat[(ny.long() % H) * W + nx.long() % W]
-            )
-        s.age += 1
-        was = s.alive
-        s.alive = was & (s.energy > 0) & (s.age < MAX_AGE)
+            energy = energy - POISON_DRAIN * s.poison_flat[new_cell]
+        age = s.age[idx] + 1
+        was = alive
+        alive = was & (energy > 0) & (age < MAX_AGE)
         if zap is not None:  # lightning kills outright; the body is left as meat
-            s.alive &= ~zap
+            alive &= ~zap
             s.struck += zap.sum()
         if VOLCANO:  # lava burns whoever ends the step in it
-            cooked = was & (s.lava[ny.long() % H, nx.long() % W] > LAVA_KILL)
-            s.alive &= ~cooked
+            cooked = was & (s.lava.view(-1)[new_cell] > LAVA_KILL)
+            alive &= ~cooked
             s.burned += cooked.sum()
         if PREDATION:  # the dead leave what they had as carrion
-            left = (MEAT_DROP * s.energy.clamp(min=0) * (was & ~s.alive) * 1024).floor()
+            left = (MEAT_DROP * energy.clamp(min=0) * (was & ~alive) * 1024).floor()
             s.meat += (
                 torch.zeros(H * W, device=DEV)
                 .scatter_add_(0, cell, left / 1024)
                 .view(H, W)
             )
+        s.energy.index_copy_(0, idx, energy)
+        s.age.index_copy_(0, idx, age)
+        s.alive.index_copy_(0, idx, alive)
 
         s.reproduce()
         s.t += 1
@@ -656,70 +736,83 @@ class World:
             p = torch.where(bad[:, None], parent_pos, p)
         return p
 
+    def counts(s, elig):
+        """(eligible, free) slot counts on the host, in one sync."""
+        m, n_free = torch.stack([elig.sum(), (~s.alive).sum()]).tolist()
+        return m, n_free
+
     def reproduce_sex(s):
         elig = s.alive & (s.energy > REPRO_E)
-        m = int(elig.sum())
-        free = (~s.alive).nonzero().squeeze(1)
-        n = min(m // 2, len(free))
+        m, n_free = s.counts(elig)
+        if min(m // 2, n_free) == 0:
+            return
+        a, b, ok = s.pair_up(elig, m, bucket(m // 2))
+        # Only a few percent of the candidate pairs pass (same cell, close colours),
+        # and pair_up puts those first. Count them (a second small sync) so the
+        # per-gene work below is sized to the real births, not to every eligible.
+        n = min(int(ok.sum()), n_free)
         if n == 0:
             return
         # Work in a bucketed batch of k (see bucket()); pairs past n are padding.
-        k = min(bucket(n), len(free))
-        a, b, ok = s.pair_up(elig, m, k)
-        ok &= torch.arange(k, device=DEV) < n
-        kids = free[:k]
+        k = min(bucket(n), n_free)
+        a, b, ok = a[:k], b[:k], ok[:k] & (torch.arange(k, device=DEV) < n)
+        kids = first_slots(~s.alive, k)  # the first k free slots
         # Both parents pay; the child gets the payments. Index_add of zeros for
         # padding pairs, since those may repeat a real parent's slot.
         pay_a = SEX_COST * s.energy[a] * ok
         pay_b = SEX_COST * s.energy[b] * ok
         s.energy.index_add_(0, a, -pay_a).index_add_(0, b, -pay_b)
-        s.energy[kids] = pay_a + pay_b
-        s.pos[kids] = s.birth_pos(s.pos[a])
-        s.heading[kids] = torch.rand(k, device=DEV) * TAU
-        s.age[kids] = 0
-        s.h[kids] = 0
-        s.sick[kids] = False
+        # Kids are distinct slots, so index_copy_ (much faster than kids-indexed
+        # assignment on MPS) and index_select for the rows read.
+        s.energy.index_copy_(0, kids, pay_a + pay_b)
+        s.pos.index_copy_(0, kids, s.birth_pos(s.pos.index_select(0, a)))
+        s.heading.index_copy_(0, kids, torch.rand(k, device=DEV) * TAU)
+        s.age.index_fill_(0, kids, 0)
+        s.h.index_fill_(0, kids, 0)
+        s.sick.index_fill_(0, kids, False)
         # Uniform crossover per gene, then mutation; scalar genes mix or pick one.
         from_a = torch.rand(k, G, device=DEV) < 0.5
-        child = torch.where(from_a, s.genome[a], s.genome[b])
-        s.genome[kids] = child + torch.randn(k, G, device=DEV) * MUT_STD
+        ga, gb = s.genome.index_select(0, a), s.genome.index_select(0, b)
+        child = torch.where(from_a, ga, gb)
+        s.genome.index_copy_(0, kids, child + torch.randn(k, G, device=DEV) * MUT_STD)
         if PREDATION:
             mix = (s.diet[a] + s.diet[b]) / 2
-            s.diet[kids] = (mix + torch.randn(k, device=DEV) * DIET_MUT_STD).clamp(0, 1)
+            diet = (mix + torch.randn(k, device=DEV) * DIET_MUT_STD).clamp(0, 1)
+            s.diet.index_copy_(0, kids, diet)
         if BODY:
             mix = (s.body[a] + s.body[b]) / 2
-            s.body[kids] = (mix + torch.randn(k, 3, device=DEV) * BODY_MUT_STD).clamp(
-                BODY_MIN, BODY_MAX
-            )
+            body = mix + torch.randn(k, 3, device=DEV) * BODY_MUT_STD
+            s.body.index_copy_(0, kids, body.clamp(BODY_MIN, BODY_MAX))
         mix = (s.pick[a] + s.pick[b]) / 2
-        s.pick[kids] = (mix + torch.randn(k, device=DEV) * PICK_MUT_STD).clamp(min=0)
+        pick = (mix + torch.randn(k, device=DEV) * PICK_MUT_STD).clamp(min=0)
+        s.pick.index_copy_(0, kids, pick)
         flip = (torch.rand(k, device=DEV) < LOOP_MUT_P).long()
         sign = torch.randint(0, 2, (k,), device=DEV) * 2 - 1
         loops = torch.where(torch.rand(k, device=DEV) < 0.5, s.loops[a], s.loops[b])
-        s.loops[kids] = (loops + flip * sign).clamp(1, K_MAX)
+        s.loops.index_copy_(0, kids, (loops + flip * sign).clamp(1, K_MAX))
         mix = (s.color[a] + s.color[b]) / 2
-        s.color[kids] = (mix + torch.randn(k, 3, device=DEV) * 0.02).clamp(0.2, 1)
+        color = (mix + torch.randn(k, 3, device=DEV) * 0.02).clamp(0.2, 1)
+        s.color.index_copy_(0, kids, color)
         s.birth_ids(kids, a, b, ok)
-        s.alive[kids] = ok
+        s.alive.index_copy_(0, kids, ok)
 
     def reproduce(s):
         if SEX:
             return s.reproduce_sex()
         elig = s.alive & (s.energy > REPRO_E)
-        m = int(elig.sum())
-        free = (~s.alive).nonzero().squeeze(1)
-        n = min(m, len(free))
+        m, n_free = s.counts(elig)
+        n = min(m, n_free)
         if n == 0:
             return
         # Bucketed batches (see bucket()): eligible parents first in random order,
         # then padding slots (distinct, possibly alive), masked by ok.
-        k, M = min(bucket(n), len(free)), bucket(m)
+        k, M = min(bucket(n), n_free), bucket(m)
         cand = first_slots(elig, M)
         real = torch.arange(M, device=DEV) < m
         pick = torch.where(real, torch.rand(M, device=DEV), 2.0).argsort()[:k]
         parents = cand[pick]
         ok = real[pick] & (torch.arange(k, device=DEV) < n)
-        kids = free[:k]
+        kids = first_slots(~s.alive, k)  # the first k free slots
 
         s.energy[parents] *= torch.where(ok, 0.5, 1.0)
         s.energy[kids] = s.energy[parents] * ok
@@ -733,7 +826,8 @@ class World:
                 s.diet[parents] + torch.randn(k, device=DEV) * DIET_MUT_STD
             ).clamp(0, 1)
 
-        s.genome[kids] = s.genome[parents] + torch.randn(k, G, device=DEV) * MUT_STD
+        child = s.genome.index_select(0, parents)
+        s.genome.index_copy_(0, kids, child + torch.randn(k, G, device=DEV) * MUT_STD)
         if BODY:
             s.body[kids] = (
                 s.body[parents] + torch.randn(k, 3, device=DEV) * BODY_MUT_STD
@@ -745,7 +839,7 @@ class World:
             0.2, 1
         )
         s.birth_ids(kids, parents, parents, ok)
-        s.alive[kids] = ok
+        s.alive.index_copy_(0, kids, ok)
 
     def birth_ids(s, kids, a, b, ok):
         """Give newborns a fresh uid and record family: parent_id is the first
@@ -906,9 +1000,10 @@ class World:
         _, _, ex, ey = s._profiles()
         return torch.einsum("s,sh,sw->hw", s.storm_strength(), ey, ex)
 
-    def weather(s):
+    def weather(s, cell=None):
         """Advance the storms one step and work out what they do: sets s.rain and
-        returns (wind [N_MAX, 2], zap [N_MAX] bool, creatures hit by lightning).
+        returns (wind [n, 2], zap [n] bool, creatures hit by lightning) for the
+        creatures in the flat grid cells `cell` [n] (default: every slot, n = N_MAX).
         Draws a fixed amount of RNG per step and never syncs the host."""
         s.storm_age += 1
         s.spawn_storms(s.storm_age >= s.storm_life)
@@ -930,7 +1025,8 @@ class World:
         wy = torch.einsum("s,sh,sw->hw", v, ey, ex * dx)
         wx += torch.einsum("s,sh,sw->hw", k * s.storm_vel[:, 0], ey, ex)
         wy += torch.einsum("s,sh,sw->hw", k * s.storm_vel[:, 1], ey, ex)
-        cell = (s.pos[:, 1].long() % H) * W + s.pos[:, 0].long() % W
+        if cell is None:
+            cell = (s.pos[:, 1].long() % H) * W + s.pos[:, 0].long() % W
         wind = torch.stack([wx.view(-1)[cell], wy.view(-1)[cell]], 1)
 
         # Lightning: each storm may strike somewhere near its eye.
@@ -983,8 +1079,9 @@ class World:
         is order-independent (rolls, and lava amounts that are multiples of 1/1024).
 
         The lava work costs a few ms, so it is skipped while s.lava_busy is False:
-        no lava anywhere and no vent erupting or due to. step() reads that flag at
-        its existing nonzero() sync; set it yourself after writing lava by hand."""
+        no lava anywhere and no vent erupting or due to. step() sets it from the
+        device flag s.busy_next at its one host sync, so after writing lava by hand
+        set s.busy_next (or call volcanoes() directly with s.lava_busy set)."""
         r = torch.rand(VOLCANO_N, 3, device=DEV)
         throw = torch.randn(VOLCANO_N, 2, device=DEV) * BOMB_DIST * VOLCANO_R
         s.vent_wait -= 1
@@ -1016,30 +1113,7 @@ class World:
         new.index_add_(0, idx, disc * (round(BOMB_LAVA / q) * q))
         if TERRAIN:
             new = new * s.open.view(-1)
-        lava = s.lava + new.view(H, W)
-
-        # Flow: a cell with lower 4-neighbours (ground plus lava) passes LAVA_FLOW of
-        # its lava on, split among them by slope ** LAVA_SPREAD, so streams pick
-        # out the valleys and pits fill until they spill. Rolls only: deterministic.
-        surf = s.elev + lava
-        if TERRAIN:
-            surf = surf + 1e3 * s.wall  # walls are cliffs lava never climbs
-        # Drops are scaled by the steepest before the power, so tiny slopes can't
-        # underflow: tot is at least 1 wherever anything flows, and mass is kept.
-        d = [(surf - surf.roll((-dy, -dx), (0, 1))).clamp(min=0) for dy, dx in NBRS4]
-        top = torch.maximum(torch.maximum(d[0], d[1]), torch.maximum(d[2], d[3]))
-        w = [(g / top.clamp(min=1e-30)) ** LAVA_SPREAD for g in d]
-        tot = sum(w[1:], w[0])
-        go = LAVA_FLOW * lava * (top > 0)
-        per = go / tot.clamp(min=1)
-        lava = sum(((g * per).roll(d, (0, 1)) for g, d in zip(w, NBRS4)), lava - go)
-
-        # Cool: each covered cell loses LAVA_COOL to rock per step (a crust, so
-        # thick flows run on while thin films set), and anything thinner than
-        # LAVA_MIN sets at once.
-        set_ = lava < LAVA_MIN + LAVA_COOL
-        rock = torch.where(set_, lava, LAVA_COOL)
-        s.lava = lava - rock
+        s.lava, rock = flow_and_cool(s.lava + new.view(H, W), s.elev, s.wall)
         s.elev += rock
         s.ash += rock
         s.food *= s.lava < LAVA_KILL
@@ -1053,6 +1127,7 @@ class World:
         s.vent_left[i] = max(float(s.vent_left[i]), ERUPT_STEPS)
         s.vent_wait[i] = max(float(s.vent_wait[i]), ERUPT_STEPS + VOLCANO_GAP / 2)
         s.lava_busy = True
+        s.busy_next = torch.ones((), dtype=torch.bool, device=DEV)
 
     def tick_bolts(s):
         """Fade the lightning flashes by one frame (render only)."""

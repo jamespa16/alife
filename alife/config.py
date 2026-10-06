@@ -13,6 +13,7 @@ elif torch.backends.mps.is_available():  # Apple Silicon GPU
 else:
     DEV = "cpu"
 TAU = 2 * math.pi
+COMPILE = 1  # torch.compile the hot grid physics (falls back to eager if it fails)
 
 # ---- world ----
 W = H = 768  # food grid size == window size
