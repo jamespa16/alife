@@ -29,6 +29,20 @@ DAY_PERIOD = 600  # steps per day
 NIGHT_GROWTH = 0.1  # fraction of normal food regrowth left in full darkness
 NIGHT_SENSE = 0.5  # sensing reach is cut by this fraction in full darkness
 
+# ---- storms (key W summons one at the mouse) ----
+STORMS = 1  # roaming cyclones: rain, swirling wind, lightning, rain sensor (0 = off)
+STORM_N = 3  # storm slots; each forms, peaks, dies out and re-forms elsewhere
+STORM_R = 70.0  # typical storm radius in cells (each storm is 0.7-1.3x this)
+STORM_LIFE = 1500  # typical steps from forming to dying out (each is 0.5-1.5x this)
+STORM_GAP = 1000  # a slot stays calm for up to this many steps between storms
+STORM_SPEED = 0.4  # cells per step a storm drifts
+STORM_WANDER = 0.02  # radians per step its course wanders (std)
+STORM_WIND = 1.0  # peak swirl speed at full strength, cells per step
+STORM_GROWTH = 8.0  # rain multiplies food regrowth by 1 + this x rain
+STRIKE_P = 0.05  # per step, chance a full-strength storm throws lightning
+STRIKE_R = 4.0  # lightning kills creatures and burns food within this many cells
+BOLT_FADE = 0.75  # per frame brightness kept by a lightning flash (render only)
+
 # ---- display ----
 TRAIL_DECAY = 0.9  # per frame brightness kept by creature trails (0 = no trails)
 
@@ -153,7 +167,9 @@ def _derive():
     N_IN = 2 * len(SENSE_ANGLES) + 1 + len(SENSE_ANGLES) * (PHERO_CH + 2 * PREDATION)
     # then, if TERRAIN, wall x3 and poison x3
     N_IN += 2 * len(SENSE_ANGLES) * TERRAIN
-    # then, if DAYNIGHT, the light level
+    # then, if STORMS, rain x3
+    N_IN += len(SENSE_ANGLES) * STORMS
+    # then, if DAYNIGHT, the light level (always the last column)
     N_IN += DAYNIGHT
     # turn, speed, one deposit per pheromone channel, then attack if PREDATION,
     # then give if SHARE
@@ -191,7 +207,18 @@ def override(settings):
 
 
 # Constants whose change makes a saved world's tensors the wrong shape.
-SHAPE_KEYS = {"N_IN", "N_OUT", "G", "N_MAX", "N_HID", "K_MAX", "W", "H", "PHERO_CH"}
+SHAPE_KEYS = {
+    "N_IN",
+    "N_OUT",
+    "G",
+    "N_MAX",
+    "N_HID",
+    "K_MAX",
+    "W",
+    "H",
+    "PHERO_CH",
+    "STORM_N",
+}
 
 
 def snapshot():

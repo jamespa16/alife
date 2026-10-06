@@ -191,3 +191,16 @@ def test_share_toggle_sets_columns_and_n_out(tmp_path, on):
     )
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == str(on)
+
+
+def test_storms_toggle_columns_and_reproducible(tmp_path):
+    outs = {}
+    for on in (0, 1, 1):
+        log = tmp_path / f"s{on}.csv"
+        r = alife("--headless", "--steps", "20", "--seed", "2", "--log", str(log),
+                  "--log-every", "10", "--set", f"STORMS={on}", *SMALL)  # fmt: skip
+        assert r.returncode == 0, r.stderr
+        text = log.read_text()
+        assert outs.setdefault(on, text) == text  # same seed, same CSV
+    head = {on: next(csv.DictReader(t.splitlines())).keys() for on, t in outs.items()}
+    assert {"rain", "struck"} <= head[1] and not {"rain", "struck"} & head[0]

@@ -27,6 +27,11 @@ Rendering only. A soft bloom around creatures (blur a bright copy of the creatur
 - Touches: `render.py` (the existing `blur` gives the bloom cheaply on the GPU), a render-only attack mask and meteor animation state added to `World.TRANSIENT` so save files ignore them.
 - Watch: frame time at full population; bloom should be one or two blurs of the `[H, W, 3]` layer, not per-creature work. Keep it all toggleable (e.g. key B) and leave `TRAIL_DECAY` behaviour unchanged.
 
+## Storms (M) ✅
+Roaming cyclones (`STORM_N` slots) form, drift, peak and die out, then re-form elsewhere after a calm spell. Rain makes plants shoot up behind them, a swirling vortex wind shoves creatures around the eye, and lightning kills whatever it hits (leaving meat) and burns the food there. A rain sensor lets brains learn to chase the green or flee the bolts. Key W summons a storm at the mouse. Rendered as rotating spiral cloud decks with a clear eye, rain streaks, forked bolts and a sky flash.
+- Touches: `World.weather()` / `strike()` at the start of `step()`, the move (wind), death (lightning), regrowth (rain), `N_IN` += 3 before the light column, `render.storm_layer`, `run_window` bolts.
+- Watch: do creatures evolve to follow storms (food) or avoid the eye (lightning, being blown into poison)? Does lightning meat help carnivores? Next: let the wind carry pheromones.
+
 ## Suggested order
 
 1. Bloom and action visuals: quick, and makes everything after it look better.

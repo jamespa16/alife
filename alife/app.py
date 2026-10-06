@@ -144,6 +144,8 @@ def run_window(world, steps, log, save=None, save_every=None, slog=None):
         PICK_RADIUS,
         RING_FRAMES,
         SPECIES,
+        STORMS,
+        STRIKE_R,
         TICK_LEN,
         TICK_ZOOM,
         H,
@@ -151,7 +153,7 @@ def run_window(world, steps, log, save=None, save_every=None, slog=None):
     )
     from .hud import draw_hud, make_hud
     from .panel import Inspector, View, draw_panel, make_panel
-    from .render import heading_ticks, render
+    from .render import bolt_lines, bolts, heading_ticks, render
     from .tree import History, draw_tree, hit_test, make_tree
 
     slog = slog or SpeciesLog()
@@ -226,6 +228,8 @@ def run_window(world, steps, log, save=None, save_every=None, slog=None):
                     world.flood()
                 elif e.key == pygame.K_p:
                     world.plague()
+                elif e.key == pygame.K_w:
+                    world.summon_storm(*view.to_world(*pygame.mouse.get_pos()))
                 elif e.key == pygame.K_h:
                     show_hud = not show_hud
                 elif e.key == pygame.K_b:
@@ -283,7 +287,23 @@ def run_window(world, steps, log, save=None, save_every=None, slog=None):
                 col = tuple(round(255 * (1 - f)) for _ in range(3))
                 rad = max(round(r * (0.3 + 1.2 * f) * view.zoom * view.scale), 1)
                 pygame.draw.circle(screen, col, (round(sx), round(sy)), rad, 2)
+            if STORMS:  # forked bolts at fresh strikes, a blue halo round a white core
+                px = view.zoom * view.scale
+                for bx, by, b in bolts(world):
+                    seed = hash((round(bx, 3), round(by, 3)))  # same strike, same shape
+                    for line in bolt_lines(bx, by, 10 * STRIKE_R, seed):
+                        pts = [view.to_screen(x, y) for x, y in line]
+                        glow = tuple(round(c * b) for c in (90, 120, 255))
+                        pygame.draw.lines(
+                            screen, glow, False, pts, max(round(px * 2), 3)
+                        )
+                        core = tuple(round(255 * b) for _ in range(3))
+                        pygame.draw.lines(
+                            screen, core, False, pts, max(round(px / 2), 1)
+                        )
         world.tick_rings()
+        if STORMS:
+            world.tick_bolts()
         if show_hud:
             screen.blit(hud, (0, 0))
         if insp.data is not None:

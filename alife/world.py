@@ -17,6 +17,7 @@ from .config import (
     BODY_MAX,
     BODY_MIN,
     BODY_MUT_STD,
+    BOLT_FADE,
     DAY_PERIOD,
     DAYNIGHT,
     DEV,
@@ -78,6 +79,17 @@ from .config import (
     SPECIES_EVERY,
     SPECIES_NEW_MAX,
     SPEED_COST,
+    STORM_GAP,
+    STORM_GROWTH,
+    STORM_LIFE,
+    STORM_N,
+    STORM_R,
+    STORM_SPEED,
+    STORM_WANDER,
+    STORM_WIND,
+    STORMS,
+    STRIKE_P,
+    STRIKE_R,
     TAU,
     TERRAIN,
     TERRAIN_SCALE,
@@ -102,6 +114,12 @@ def light_at(t):
     """Light level in [0, 1] at step t: a sine squashed so days have a flat noon and
     a flat midnight (clamp(0.5 + 0.75 sin)), roughly 60% light. A function of t only."""
     return min(max(0.5 + 0.75 * math.sin(TAU * t / DAY_PERIOD), 0.0), 1.0)
+
+
+def torus_delta(p, c, size):
+    """Shortest wrapped offset p - c on the torus (any shapes that broadcast to [..., 2])."""
+    half = size / 2
+    return (p - c + half) % size - half
 
 
 def _device_module():
@@ -225,6 +243,21 @@ class World:
         s.sp_size = torch.zeros(0, dtype=torch.long, device=DEV)
         s.next_species = 0
         s.events = []  # species births and extinctions, drained by take_events()
+        # Storms: eye position, drift velocity, radius, lifetime, spin (+1/-1) and age
+        # (negative while the slot is calm). No RNG is drawn when STORMS is off.
+        s.storm_pos = torch.zeros(STORM_N, 2, device=DEV)
+        s.storm_vel = torch.zeros(STORM_N, 2, device=DEV)
+        s.storm_r = torch.full((STORM_N,), STORM_R, device=DEV)
+        s.storm_life = torch.ones(STORM_N, device=DEV)
+        s.storm_spin = torch.ones(STORM_N, device=DEV)
+        s.storm_age = torch.full((STORM_N,), -1.0, device=DEV)
+        s.rain = torch.zeros(H, W, device=DEV)  # this step's rain, summed over storms
+        s.struck = torch.zeros((), dtype=torch.long, device=DEV)  # lightning deaths
+        s.bolt = torch.zeros(STORM_N, 3, device=DEV)  # render-only: x, y, brightness
+        if STORMS:
+            s.spawn_storms(torch.ones(STORM_N, dtype=torch.bool, device=DEV))
+            s.storm_age[0] = 0.2 * s.storm_life[0]  # the first storm is already brewing
+            s.rain = s.rain_field()
         if SPECIES:
             s.update_species()
 
@@ -247,6 +280,12 @@ class World:
             s.plague_left -= 1
             if s.plague_left == 0:
                 s.sick[:] = False
+
+        # Weather: storms drift, rain falls, wind swirls, lightning strikes.
+        wind = zap = None
+        if STORMS:
+            wind, zap = s.weather()
+            zap &= s.alive
 
         # Eat: creatures sharing a cell split what is there.
         food = s.food.view(-1)
@@ -288,6 +327,8 @@ class World:
             sensors.append(blur(s.aggr)[sy, sx].tanh())
         if TERRAIN:  # wall and poison at each sense point -> [N, 6]
             sensors.append(s.terr_s[:, sy, sx].permute(1, 0, 2).reshape(N_MAX, -1))
+        if STORMS:  # rain at each sense point -> [N, 3]
+            sensors.append(s.rain[sy, sx])
         if DAYNIGHT:  # time of day -> [N, 1]
             sensors.append(torch.full((N_MAX, 1), light, device=DEV))
         x = torch.cat(sensors, 1)
@@ -303,8 +344,10 @@ class World:
         # To add an output: it is column 2 + PHERO_CH + ...; bump N_OUT in config.
         s.heading = (s.heading + turn) % TAU
         ox, oy = s.pos[:, 0], s.pos[:, 1]
-        nx = (ox + speed * s.heading.cos()) % W
-        ny = (oy + speed * s.heading.sin()) % H
+        dx, dy = speed * s.heading.cos(), speed * s.heading.sin()
+        if wind is not None:  # storms push creatures around their eye
+            dx, dy = dx + wind[:, 0], dy + wind[:, 1]
+        nx, ny = (ox + dx) % W, (oy + dy) % H
         if TERRAIN:  # walls block: slide along one axis if that is open, else stay
 
             def blocked(x, y):
@@ -384,6 +427,9 @@ class World:
         s.age += 1
         was = s.alive
         s.alive = was & (s.energy > 0) & (s.age < MAX_AGE)
+        if zap is not None:  # lightning kills outright; the body is left as meat
+            s.alive &= ~zap
+            s.struck += zap.sum()
         if PREDATION:  # the dead leave what they had as carrion
             left = (MEAT_DROP * s.energy.clamp(min=0) * (was & ~s.alive) * 1024).floor()
             s.meat += (
@@ -400,6 +446,8 @@ class World:
         growth = FOOD_GROWTH
         if DAYNIGHT:  # plants grow by day
             growth *= NIGHT_GROWTH + (1 - NIGHT_GROWTH) * light_at(s.t)
+        if STORMS:  # rain makes plants shoot up
+            growth = growth * (1 + STORM_GROWTH * s.rain)
         s.food = torch.minimum(s.food + growth * s.fert, s.fert)
         if PREDATION:
             s.meat *= MEAT_DECAY
@@ -408,7 +456,7 @@ class World:
             s.phero = mixed * PHERO_DECAY
 
     # Attributes that are render-only state, never saved.
-    TRANSIENT = ("trail", "atk_vis", "rings")
+    TRANSIENT = ("trail", "atk_vis", "rings", "bolt")
 
     @torch.no_grad()
     def save(s, path):
@@ -465,6 +513,7 @@ class World:
         s.trail = None
         s.atk_vis = None
         s.rings = []
+        s.bolt = torch.zeros(STORM_N, 3, device=DEV)
         s.events = []
         torch.set_rng_state(data["rng"]["cpu"])
         mod = _device_module()
@@ -703,6 +752,109 @@ class World:
             ring[2] += 1
         s.rings = [r for r in s.rings if r[2] < RING_FRAMES]
 
+    def storm_strength(s):
+        """Each storm's strength in [0, 1]: sin over its life, 0 while calm. [STORM_N]"""
+        a = s.storm_age / s.storm_life
+        return ((math.pi * a).sin() * ((a >= 0) & (a <= 1))).clamp(min=0)
+
+    def spawn_storms(s, mask):
+        """Re-roll the storm slots in `mask` [STORM_N]: a random spot, course, size,
+        spin and lifetime, after a random calm spell (negative age). Draws the same
+        RNG whatever the mask, so the stream never depends on the weather."""
+        n = STORM_N
+        pos = torch.rand(n, 2, device=DEV) * s.size
+        ang = torch.rand(n, device=DEV) * TAU
+        vel = torch.stack([ang.cos(), ang.sin()], 1) * STORM_SPEED
+        r = STORM_R * (0.7 + 0.6 * torch.rand(n, device=DEV))
+        life = STORM_LIFE * (0.5 + torch.rand(n, device=DEV))
+        spin = torch.randint(0, 2, (n,), device=DEV) * 2.0 - 1
+        age = -torch.rand(n, device=DEV) * STORM_GAP
+        m = mask[:, None]
+        s.storm_pos = torch.where(m, pos, s.storm_pos)
+        s.storm_vel = torch.where(m, vel, s.storm_vel)
+        s.storm_r = torch.where(mask, r, s.storm_r)
+        s.storm_life = torch.where(mask, life, s.storm_life)
+        s.storm_spin = torch.where(mask, spin, s.storm_spin)
+        s.storm_age = torch.where(mask, age, s.storm_age)
+
+    def _profiles(s):
+        """Per storm, wrapped offsets of every column and row from its eye (dx [S, W],
+        dy [S, H]) and the Gaussian falloff along each (ex, ey). A storm's footprint
+        exp(-d^2/R^2) is ey (x) ex, so whole-grid fields are cheap einsums."""
+        dx = torus_delta(torch.arange(W, device=DEV) + 0.5, s.storm_pos[:, 0:1], W)
+        dy = torus_delta(torch.arange(H, device=DEV) + 0.5, s.storm_pos[:, 1:2], H)
+        r = s.storm_r[:, None]
+        return dx, dy, torch.exp(-((dx / r) ** 2)), torch.exp(-((dy / r) ** 2))
+
+    def rain_field(s):
+        """Rain [H, W]: a Gaussian of each storm's strength around its eye, summed."""
+        _, _, ex, ey = s._profiles()
+        return torch.einsum("s,sh,sw->hw", s.storm_strength(), ey, ex)
+
+    def weather(s):
+        """Advance the storms one step and work out what they do: sets s.rain and
+        returns (wind [N_MAX, 2], zap [N_MAX] bool, creatures hit by lightning).
+        Draws a fixed amount of RNG per step and never syncs the host."""
+        s.storm_age += 1
+        s.spawn_storms(s.storm_age >= s.storm_life)
+        turn = torch.randn(STORM_N, device=DEV) * STORM_WANDER
+        c, sn = turn.cos(), turn.sin()
+        vx, vy = s.storm_vel.unbind(1)
+        s.storm_vel = torch.stack([vx * c - vy * sn, vx * sn + vy * c], 1)
+        s.storm_pos = (s.storm_pos + s.storm_vel) % s.size
+        k = s.storm_strength()
+        dx, dy, ex, ey = s._profiles()
+        s.rain = torch.einsum("s,sh,sw->hw", k, ey, ex)
+
+        # Wind on the grid: a vortex around each eye, (-dy, dx) x spin / R x the
+        # footprint, scaled so its peak (at R / sqrt(2), where r exp(-r^2/R^2) tops
+        # out at R / sqrt(2e)) is STORM_WIND; plus the storm's drift. Creatures read
+        # it at their cell.
+        v = k * s.storm_spin / s.storm_r * STORM_WIND * math.sqrt(2 * math.e)
+        wx = -torch.einsum("s,sh,sw->hw", v, ey * dy, ex)
+        wy = torch.einsum("s,sh,sw->hw", v, ey, ex * dx)
+        wx += torch.einsum("s,sh,sw->hw", k * s.storm_vel[:, 0], ey, ex)
+        wy += torch.einsum("s,sh,sw->hw", k * s.storm_vel[:, 1], ey, ex)
+        cell = (s.pos[:, 1].long() % H) * W + s.pos[:, 0].long() % W
+        wind = torch.stack([wx.view(-1)[cell], wy.view(-1)[cell]], 1)
+
+        # Lightning: each storm may strike somewhere near its eye.
+        fire = torch.rand(STORM_N, device=DEV) < STRIKE_P * k
+        jitter = torch.randn(STORM_N, 2, device=DEV) * s.storm_r[:, None] * 0.4
+        return wind, s.strike((s.storm_pos + jitter) % s.size, fire)[cell]
+
+    def strike(s, pt, fire):
+        """Lightning at the points pt [S, 2] where fire [S] is set: burns the food in
+        the cells within STRIKE_R and returns that burnt mask [H * W] (whoever stands
+        there dies this step). Touches only a small patch around each point."""
+        r = math.ceil(STRIKE_R)
+        o = torch.arange(-r, r + 1, device=DEV, dtype=torch.float)
+        ox, oy = o[None, :], o[:, None]
+        disc = (ox**2 + oy**2 <= STRIKE_R**2).view(-1)
+        c = pt.floor().long()
+        cx = (c[:, None, 0:1] + ox.long()) % W  # [S, 1, 2r+1]
+        cy = (c[:, None, 1:2] + oy.long()) % H  # [S, 2r+1, 1]
+        idx = (cy * W + cx).view(-1)  # [S * (2r+1)^2]
+        hit = (disc[None] & fire[:, None]).float().view(-1)
+        burn = torch.zeros(H * W, device=DEV).index_add_(0, idx, hit) > 0
+        s.food.view(-1).masked_fill_(burn, 0)
+        s.bolt[:, :2] = torch.where(fire[:, None], pt, s.bolt[:, :2])
+        s.bolt[:, 2] = torch.where(fire, 1.0, s.bolt[:, 2])  # render-only flash
+        return burn
+
+    def summon_storm(s, x, y):
+        """Key W: the calmest storm slot re-forms at (x, y), already near full strength."""
+        if not STORMS:
+            return
+        i = int(s.storm_strength().argmin())
+        s.storm_pos[i] = torch.tensor([x, y], device=DEV)
+        s.storm_age[i] = 0.3 * s.storm_life[i]
+        s.rain = s.rain_field()
+
+    def tick_bolts(s):
+        """Fade the lightning flashes by one frame (render only)."""
+        s.bolt[:, 2] *= BOLT_FADE
+
     def flood(s):
         """Refill all food to the current fertility."""
         s.food.copy_(s.fert)
@@ -746,6 +898,9 @@ class World:
             row["mean_give"] = float(s.gave[a].mean().nan_to_num())
         if SPECIES:
             row["n_species"] = int(torch.unique(s.species[a]).numel())
+        if STORMS:
+            row["rain"] = float(s.rain.mean())
+            row["struck"] = int(s.struck)
         if DAYNIGHT:
             row["light"] = light_at(s.t)
         row.update({f"loops_{k}": n for k, n in enumerate(hist.tolist(), 1)})

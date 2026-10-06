@@ -294,6 +294,7 @@ def _arena(n=2):
     w.open.fill_(1)
     w.poison_flat.zero_()
     w.terr_s.zero_()
+    w.storm_age[:] = -1e9  # clear skies: no wind, rain or lightning
     return w
 
 
@@ -996,3 +997,175 @@ def test_newborns_start_with_zero_gave():
     kids = (w.alive & (w.uid >= config.N_INIT)).nonzero().squeeze(1)
     assert len(kids) > 0
     assert (w.gave[kids] == 0).all()
+
+
+# ---- storms ----
+
+
+def _storm_world(x=300.0, y=300.0, spin=1.0):
+    """A world with one stationary full-strength storm at (x, y), the rest calm."""
+    w = make_world()
+    w.storm_age[:] = -1e9
+    w.storm_age[0] = w.storm_life[0] / 2 - 1  # weather() ages it to the peak
+    w.storm_pos[0] = torch.tensor([x, y], device=DEV)
+    w.storm_vel[:] = 0
+    w.storm_r[0] = config.STORM_R
+    w.storm_spin[0] = spin
+    return w
+
+
+@pytest.fixture
+def no_wander(monkeypatch):
+    monkeypatch.setattr(world, "STORM_WANDER", 0.0)
+    monkeypatch.setattr(world, "STRIKE_P", 0.0)
+
+
+def test_storm_strength_rises_peaks_and_falls():
+    w = make_world()
+    w.storm_life[:] = 100.0
+    w.storm_age[:] = torch.tensor([-5.0, 50.0, 100.0], device=DEV)[: config.STORM_N]
+    k = w.storm_strength()
+    assert float(k[0]) == 0 and float(k[1]) == pytest.approx(1.0)
+    assert float(k[2]) == pytest.approx(0.0, abs=1e-5)
+    assert ((k >= 0) & (k <= 1)).all()
+
+
+def test_storms_drift_and_reform(monkeypatch):
+    if not config.STORMS:
+        pytest.skip("storms off")
+    w = make_world()
+    w.storm_age[:] = w.storm_life - 1  # every storm dies out this step
+    before = w.storm_pos.clone()
+    w.weather()
+    assert (w.storm_age < 0).all()  # each slot is calm again for a while
+    assert not torch.equal(w.storm_pos, before)  # and re-forms somewhere new
+    w = _storm_world()
+    w.storm_vel[0] = torch.tensor([0.4, 0.0], device=DEV)
+    w.weather()
+    assert float(w.storm_pos[0, 0]) == pytest.approx(300.4, abs=0.01)
+
+
+def test_rain_peaks_at_the_eye_and_wraps(no_wander):
+    w = _storm_world(2.0, 2.0)
+    w.weather()
+    r = w.rain
+    assert float(r[2, 2]) == pytest.approx(1.0, abs=0.02)
+    assert float(r[H - 5, W - 5]) > 0.9  # just across the edge
+    assert float(r[H // 2, W // 2]) < 1e-6
+
+
+def test_wind_swirls_around_the_eye(no_wander):
+    for spin in (1.0, -1.0):
+        w = _storm_world(spin=spin)
+        d = config.STORM_R / 2**0.5  # where the vortex is fastest
+        w.pos[0] = torch.tensor([300.0 + d, 300.0], device=DEV)  # east of the eye
+        w.pos[1] = torch.tensor([600.0, 600.0], device=DEV)  # far away
+        wind, _ = w.weather()
+        # Tangential, positive spin turns +x into +y.
+        assert float(wind[0, 1]) * spin == pytest.approx(config.STORM_WIND, rel=0.05)
+        assert abs(float(wind[0, 0])) < 0.05
+        assert float(wind[1].norm()) < 1e-3
+    w = _storm_world()
+    w.storm_age[0] = -1e9  # calm: no wind at all
+    wind, _ = w.weather()
+    assert float(wind.abs().max()) == 0
+
+
+def test_lightning_kills_burns_and_leaves_meat(monkeypatch):
+    if not config.STORMS:
+        pytest.skip("storms off")
+    monkeypatch.setattr(world, "STRIKE_P", 1e9)  # strikes every step
+    w = _arena(2)
+    w.food.fill_(0.5)
+    w.storm_age[0] = w.storm_life[0] / 2
+    w.storm_r[0] = 0.01  # strikes land on the eye
+    w.storm_pos[0] = w.pos[0]
+    w.pos[1] = 200.5  # out of reach
+    w.step()
+    assert not bool(w.alive[0]) and bool(w.alive[1])
+    assert int(w.struck) == 1
+    assert float(w.bolt[0, 2]) == 1.0
+    assert float(w.food[50, 50]) < 0.1  # burnt, then barely regrown
+    if config.PREDATION:
+        assert float(w.meat[48:53, 48:53].sum()) > 0
+
+
+def test_strike_patch_is_a_disc_and_wraps():
+    w = make_world()
+    w.food.fill_(1.0)
+    pt = torch.zeros(config.STORM_N, 2, device=DEV)
+    fire = torch.zeros(config.STORM_N, dtype=torch.bool, device=DEV)
+    fire[0] = True
+    burn = w.strike(pt, fire).view(H, W)
+    r = config.STRIKE_R
+    want = int(sum((x**2 + y**2 <= r * r) for x in range(-5, 6) for y in range(-5, 6)))
+    assert int(burn.sum()) == want
+    assert bool(burn[0, 0]) and bool(burn[H - 1, W - 1])  # wrapped
+    assert float(w.food.sum()) == pytest.approx(H * W - want)
+
+
+def test_rain_speeds_regrowth(monkeypatch, no_wander):
+    if not config.STORMS:
+        pytest.skip("storms off")
+    gains = []
+    for g in (0.0, config.STORM_GROWTH):
+        monkeypatch.setattr(world, "STORM_GROWTH", g)
+        w = _storm_world()
+        w.alive[:] = False
+        w.food.zero_()
+        w.step()
+        gains.append(float(w.food[300, 300] / w.fert[300, 300]))
+    assert gains[1] == pytest.approx(gains[0] * (1 + config.STORM_GROWTH), rel=0.05)
+
+
+def test_rain_sensor_sits_before_the_light_column(monkeypatch, no_wander):
+    if not config.STORMS:
+        pytest.skip("storms off")
+    w = _storm_world()
+    w.alive[:] = False
+    w.alive[0] = True
+    w.pos[0] = torch.tensor([300.5, 300.5], device=DEV)
+    x = _first_input(monkeypatch, w)
+    end = config.N_IN - config.DAYNIGHT
+    rain = x[0, end - 3 : end]
+    assert (rain > 0.9).all() and (rain <= 1).all()
+
+
+def test_storms_toggle_n_in(monkeypatch):
+    saved = (config.N_IN, config.G)
+    try:
+        monkeypatch.setattr(config, "STORMS", 0)
+        config._derive()
+        off = config.N_IN
+        monkeypatch.setattr(config, "STORMS", 1)
+        config._derive()
+        assert config.N_IN == off + len(config.SENSE_ANGLES)
+    finally:
+        monkeypatch.undo()
+        config._derive()
+    assert (config.N_IN, config.G) == saved
+
+
+def test_summon_storm_and_bolts_are_transient(tmp_path):
+    if not config.STORMS:
+        pytest.skip("storms off")
+    from alife.render import bolt_lines, bolts, render
+
+    w = make_world()
+    w.summon_storm(100.0, 200.0)
+    i = int(w.storm_pos[:, 0].sub(100).abs().argmin())
+    assert w.storm_pos[i].tolist() == [100.0, 200.0]
+    assert float(w.storm_strength()[i]) > 0.5 and float(w.rain[200, 100]) > 0.5
+    w.bolt[0] = torch.tensor([10.0, 20.0, 1.0], device=DEV)
+    assert bolts(w)[0] == [10.0, 20.0, 1.0]
+    assert render(w, 0, True).shape == (W, H, 3)
+    for _ in range(40):
+        w.tick_bolts()
+    assert bolts(w) == []
+    assert "bolt" in World.TRANSIENT
+    w.save(tmp_path / "w.alife")
+    assert float(World.load(tmp_path / "w.alife").bolt.abs().sum()) == 0
+    lines = bolt_lines(10.0, 20.0, 40.0, seed=3)
+    assert lines == bolt_lines(10.0, 20.0, 40.0, seed=3)  # same strike, same shape
+    assert len(lines) >= 4 and all(len(p) >= 2 for p in lines)
+    assert sum(p[0] == (10.0, 20.0) for p in lines) == 4  # four arms from the strike
