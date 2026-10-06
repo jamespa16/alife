@@ -138,6 +138,21 @@ def light_at(t):
     return min(max(0.5 + 0.75 * math.sin(TAU * t / DAY_PERIOD), 0.0), 1.0)
 
 
+def bucket(n):
+    """Round a count up to one of a few fixed sizes (4 per octave, multiples of at
+    least 1024, at most N_MAX). MPS compiles a graph per tensor shape, so ops on a
+    count that changes every step (the living, the eligible) recompiled every step
+    and left the GPU idle; padded to buckets, they reuse a cached graph."""
+    q = max(1024, 1 << max(n.bit_length() - 3, 0))
+    return min(-(-n // q) * q, N_MAX)
+
+
+def first_slots(mask, k):
+    """k distinct slot indices: the set slots of mask in ascending order, then
+    unset ones as padding. One sort, a fixed shape per k, no host sync."""
+    return (~mask).byte().argsort(stable=True)[:k]
+
+
 def torus_delta(p, c, size):
     """Shortest wrapped offset p - c on the torus (any shapes that broadcast to [..., 2])."""
     half = size / 2
@@ -407,11 +422,16 @@ class World:
         # Act.
         # Only living creatures think: the brain dominates step time, and most
         # slots are usually empty. Dead slots get zero output (they're inert).
-        idx = s.alive.nonzero().squeeze(1)
-        if VOLCANO:  # read now: nonzero() has just synced, so this costs nothing
+        # The batch is padded with dead slots to a bucket size (see bucket()); they
+        # get 0 loops, so their h is left alone, and their output is masked.
+        idx = first_slots(s.alive, bucket(int(s.alive.sum())))
+        if VOLCANO:  # read now: the sum has just synced, so this costs nothing
             s.lava_busy = bool(s.busy_next)
+        live = s.alive[idx]
+        loops = torch.where(live, s.loops[idx], 0)
+        o, s.h[idx] = brain.think(s.genome[idx], loops, x[idx], s.h[idx])
         out = torch.zeros(N_MAX, N_OUT, device=DEV)
-        out[idx], s.h[idx] = brain.think(s.genome[idx], s.loops[idx], x[idx], s.h[idx])
+        out[idx] = o * live[:, None]
         turn = out[:, 0].tanh() * MAX_TURN
         speed = out[:, 1].sigmoid() * MAX_SPEED * s.body[:, 1]
         # To add an output: it is column 2 + PHERO_CH + ...; bump N_OUT in config.
@@ -598,29 +618,34 @@ class World:
             mod.set_rng_state(data["rng"]["dev"])
         return s
 
-    def pair_up(s, elig, k):
-        """Pick up to k mating pairs among the creatures `elig` (slot indices).
+    def pair_up(s, elig, m, k):
+        """Pick up to k mating pairs among the m creatures set in the mask `elig`.
 
         Shuffle, stable-sort by grid cell, then pair 1st+2nd, 3rd+4th... of each
         cell's run; a pair needs colour distance below both partners' `pick`. Pairs
         are taken in random order, so a full world gets a random subset. Returns
         (a, b, ok) of length k: ok marks real pairs, the rest is padding.
-        No host syncs: invalid pairs are masked instead of compacted."""
-        m = len(elig)
-        e = elig[torch.randperm(m, device=DEV)]
+        No host syncs: invalid pairs are masked instead of compacted, and the
+        candidates are padded to bucket(m) (padding sorts last and never pairs)."""
+        M = bucket(m)
+        e = first_slots(elig, M)
+        real = torch.arange(M, device=DEV) < m
+        shuffle = torch.randperm(M, device=DEV)
+        e, real = e[shuffle], real[shuffle]
         cell = (s.pos[e, 1].long() % H) * W + s.pos[e, 0].long() % W
+        cell = torch.where(real, cell, H * W)
         order = cell.sort(stable=True)[1]
-        e, cell = e[order], cell[order]
-        i = torch.arange(m, device=DEV)
-        new_run = torch.ones(m, dtype=torch.bool, device=DEV)
+        e, cell, real = e[order], cell[order], real[order]
+        i = torch.arange(M, device=DEV)
+        new_run = torch.ones(M, dtype=torch.bool, device=DEV)
         new_run[1:] = cell[1:] != cell[:-1]
         rank = i - torch.where(new_run, i, 0).cummax(0)[0]  # place within its cell
         nxt = e.roll(-1)
-        same = torch.zeros(m, dtype=torch.bool, device=DEV)
+        same = torch.zeros(M, dtype=torch.bool, device=DEV)
         same[:-1] = cell[1:] == cell[:-1]
         close = (s.color[e] - s.color[nxt]).norm(dim=1)
-        ok = (rank % 2 == 0) & same & (close < s.pick[e].minimum(s.pick[nxt]))
-        pick = torch.where(ok, torch.rand(m, device=DEV), 2.0).argsort()[:k]
+        ok = real & (rank % 2 == 0) & same & (close < s.pick[e].minimum(s.pick[nxt]))
+        pick = torch.where(ok, torch.rand(M, device=DEV), 2.0).argsort()[:k]
         return e[pick], nxt[pick], ok[pick]
 
     def birth_pos(s, parent_pos):
@@ -632,13 +657,17 @@ class World:
         return p
 
     def reproduce_sex(s):
-        elig = (s.alive & (s.energy > REPRO_E)).nonzero().squeeze(1)
+        elig = s.alive & (s.energy > REPRO_E)
+        m = int(elig.sum())
         free = (~s.alive).nonzero().squeeze(1)
-        n = min(len(elig) // 2, len(free))
+        n = min(m // 2, len(free))
         if n == 0:
             return
-        a, b, ok = s.pair_up(elig, n)
-        kids = free[:n]
+        # Work in a bucketed batch of k (see bucket()); pairs past n are padding.
+        k = min(bucket(n), len(free))
+        a, b, ok = s.pair_up(elig, m, k)
+        ok &= torch.arange(k, device=DEV) < n
+        kids = free[:k]
         # Both parents pay; the child gets the payments. Index_add of zeros for
         # padding pairs, since those may repeat a real parent's slot.
         pay_a = SEX_COST * s.energy[a] * ok
@@ -646,78 +675,87 @@ class World:
         s.energy.index_add_(0, a, -pay_a).index_add_(0, b, -pay_b)
         s.energy[kids] = pay_a + pay_b
         s.pos[kids] = s.birth_pos(s.pos[a])
-        s.heading[kids] = torch.rand(n, device=DEV) * TAU
+        s.heading[kids] = torch.rand(k, device=DEV) * TAU
         s.age[kids] = 0
         s.h[kids] = 0
         s.sick[kids] = False
         # Uniform crossover per gene, then mutation; scalar genes mix or pick one.
-        from_a = torch.rand(n, G, device=DEV) < 0.5
+        from_a = torch.rand(k, G, device=DEV) < 0.5
         child = torch.where(from_a, s.genome[a], s.genome[b])
-        s.genome[kids] = child + torch.randn(n, G, device=DEV) * MUT_STD
+        s.genome[kids] = child + torch.randn(k, G, device=DEV) * MUT_STD
         if PREDATION:
             mix = (s.diet[a] + s.diet[b]) / 2
-            s.diet[kids] = (mix + torch.randn(n, device=DEV) * DIET_MUT_STD).clamp(0, 1)
+            s.diet[kids] = (mix + torch.randn(k, device=DEV) * DIET_MUT_STD).clamp(0, 1)
         if BODY:
             mix = (s.body[a] + s.body[b]) / 2
-            s.body[kids] = (mix + torch.randn(n, 3, device=DEV) * BODY_MUT_STD).clamp(
+            s.body[kids] = (mix + torch.randn(k, 3, device=DEV) * BODY_MUT_STD).clamp(
                 BODY_MIN, BODY_MAX
             )
         mix = (s.pick[a] + s.pick[b]) / 2
-        s.pick[kids] = (mix + torch.randn(n, device=DEV) * PICK_MUT_STD).clamp(min=0)
-        flip = (torch.rand(n, device=DEV) < LOOP_MUT_P).long()
-        sign = torch.randint(0, 2, (n,), device=DEV) * 2 - 1
-        loops = torch.where(torch.rand(n, device=DEV) < 0.5, s.loops[a], s.loops[b])
+        s.pick[kids] = (mix + torch.randn(k, device=DEV) * PICK_MUT_STD).clamp(min=0)
+        flip = (torch.rand(k, device=DEV) < LOOP_MUT_P).long()
+        sign = torch.randint(0, 2, (k,), device=DEV) * 2 - 1
+        loops = torch.where(torch.rand(k, device=DEV) < 0.5, s.loops[a], s.loops[b])
         s.loops[kids] = (loops + flip * sign).clamp(1, K_MAX)
         mix = (s.color[a] + s.color[b]) / 2
-        s.color[kids] = (mix + torch.randn(n, 3, device=DEV) * 0.02).clamp(0.2, 1)
-        s.birth_ids(kids, a, b)
+        s.color[kids] = (mix + torch.randn(k, 3, device=DEV) * 0.02).clamp(0.2, 1)
+        s.birth_ids(kids, a, b, ok)
         s.alive[kids] = ok
 
     def reproduce(s):
         if SEX:
             return s.reproduce_sex()
-        parents = (s.alive & (s.energy > REPRO_E)).nonzero().squeeze(1)
+        elig = s.alive & (s.energy > REPRO_E)
+        m = int(elig.sum())
         free = (~s.alive).nonzero().squeeze(1)
-        n = min(len(parents), len(free))
+        n = min(m, len(free))
         if n == 0:
             return
-        parents = parents[torch.randperm(len(parents), device=DEV)[:n]]
-        kids = free[:n]
+        # Bucketed batches (see bucket()): eligible parents first in random order,
+        # then padding slots (distinct, possibly alive), masked by ok.
+        k, M = min(bucket(n), len(free)), bucket(m)
+        cand = first_slots(elig, M)
+        real = torch.arange(M, device=DEV) < m
+        pick = torch.where(real, torch.rand(M, device=DEV), 2.0).argsort()[:k]
+        parents = cand[pick]
+        ok = real[pick] & (torch.arange(k, device=DEV) < n)
+        kids = free[:k]
 
-        s.energy[parents] *= 0.5
-        s.energy[kids] = s.energy[parents]
+        s.energy[parents] *= torch.where(ok, 0.5, 1.0)
+        s.energy[kids] = s.energy[parents] * ok
         s.pos[kids] = s.birth_pos(s.pos[parents])
-        s.heading[kids] = torch.rand(n, device=DEV) * TAU
+        s.heading[kids] = torch.rand(k, device=DEV) * TAU
         s.age[kids] = 0
         s.h[kids] = 0  # newborns start with a blank memory
         s.sick[kids] = False
         if PREDATION:
             s.diet[kids] = (
-                s.diet[parents] + torch.randn(n, device=DEV) * DIET_MUT_STD
+                s.diet[parents] + torch.randn(k, device=DEV) * DIET_MUT_STD
             ).clamp(0, 1)
 
-        s.genome[kids] = s.genome[parents] + torch.randn(n, G, device=DEV) * MUT_STD
+        s.genome[kids] = s.genome[parents] + torch.randn(k, G, device=DEV) * MUT_STD
         if BODY:
             s.body[kids] = (
-                s.body[parents] + torch.randn(n, 3, device=DEV) * BODY_MUT_STD
+                s.body[parents] + torch.randn(k, 3, device=DEV) * BODY_MUT_STD
             ).clamp(BODY_MIN, BODY_MAX)
-        flip = (torch.rand(n, device=DEV) < LOOP_MUT_P).long()
-        sign = torch.randint(0, 2, (n,), device=DEV) * 2 - 1
+        flip = (torch.rand(k, device=DEV) < LOOP_MUT_P).long()
+        sign = torch.randint(0, 2, (k,), device=DEV) * 2 - 1
         s.loops[kids] = (s.loops[parents] + flip * sign).clamp(1, K_MAX)
-        s.color[kids] = (s.color[parents] + torch.randn(n, 3, device=DEV) * 0.02).clamp(
+        s.color[kids] = (s.color[parents] + torch.randn(k, 3, device=DEV) * 0.02).clamp(
             0.2, 1
         )
-        s.birth_ids(kids, parents, parents)
-        s.alive[kids] = True
+        s.birth_ids(kids, parents, parents, ok)
+        s.alive[kids] = ok
 
-    def birth_ids(s, kids, a, b):
+    def birth_ids(s, kids, a, b, ok):
         """Give newborns a fresh uid and record family: parent_id is the first
         parent, gen is one more than the older parent's, species is inherited from
-        the first parent until the next clustering pass. No host sync."""
-        n = len(kids)
+        the first parent until the next clustering pass. Only the kids set in ok
+        are born; they get consecutive uids. No host sync."""
+        n = ok.long().cumsum(0)
         s.parent_id[kids] = s.uid[a]
-        s.uid[kids] = s.next_uid + torch.arange(n, device=DEV)
-        s.next_uid += n
+        s.uid[kids] = s.next_uid + n - 1
+        s.next_uid += n[-1]
         s.gen[kids] = torch.maximum(s.gen[a], s.gen[b]) + 1
         s.species[kids] = s.species[a]
         s.gave[kids] = 0

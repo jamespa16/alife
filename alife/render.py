@@ -30,7 +30,7 @@ from .config import (
     H,
     W,
 )
-from .world import blur, light_at, torus_delta
+from .world import blur, bucket, first_slots, light_at, torus_delta
 
 # Glow colour per pheromone channel (cycled if there are more channels).
 PHERO_COLORS = torch.tensor(
@@ -63,11 +63,10 @@ def storm_layer(world):
     its rain) broken into rotating spiral bands, with a clear eye. Render only."""
     k = world.storm_strength()
     dx, dy, ex, ey = world._profiles()
-    d = torch.stack(
-        torch.broadcast_tensors(dx[:, None, :], dy[:, :, None])
-    )  # [2, S, H, W]
-    r = d.norm(dim=0) / world.storm_r[:, None, None]  # in storm radii
-    theta = torch.atan2(d[1], d[0])
+    gx, gy = dx[:, None, :], dy[:, :, None]  # broadcast to [S, H, W]
+    # sqrt by hand: norm(dim=0) of a stacked [2, S, H, W] took ~33 ms on MPS.
+    r = (gx**2 + gy**2).sqrt() / world.storm_r[:, None, None]  # in storm radii
+    theta = torch.atan2(gy, gx)
     spin = world.storm_spin[:, None, None]
     phase = CLOUD_ARMS * theta - spin * (CLOUD_TWIST * r + 0.02 * world.t)
     bands = 0.55 + 0.45 * phase.sin()
@@ -149,7 +148,18 @@ def render(world, mode, fx=True, highlight=None):
         img = img * (1 - 0.8 * up) + ROCK * (0.8 * up)
         img = img * (1 - 0.85 * vent_spots(world, 4.0).sum(0).clamp(max=1)[..., None])
         img = img * (1 + (0.15 + 2 * up) * hillshade(world)[..., None])
-    idx = world.alive.nonzero().squeeze(1)
+    # The living, padded with dead slots to a bucket size so MPS reuses its graphs
+    # (see world.bucket). Padding is drawn to a spare pixel past the end, dropped.
+    idx = first_slots(world.alive, bucket(int(world.alive.sum())))
+    live = world.alive[idx]
+    lay = torch.zeros(H * W + 1, 3, device=DEV)
+    hit = torch.zeros(H * W + 1, dtype=torch.bool, device=DEV)
+
+    def draw(x, y, on):
+        p = torch.where(on, (y % H) * W + x % W, H * W)
+        lay[p] = col
+        hit[p] = True
+
     cx = world.pos[idx, 0].long() % W
     cy = world.pos[idx, 1].long() % H
     if mode == 0:
@@ -168,14 +178,16 @@ def render(world, mode, fx=True, highlight=None):
     if highlight is not None:  # render-only: the chosen species bright, the rest dim
         mine = (world.species[idx] == highlight)[:, None]
         col = torch.where(mine, col * 0.5 + 0.5, col * 0.2)
-    trail[cy, cx] = col
+    draw(cx, cy, live)
     if BODY:  # big bodies cover more pixels: 2x2 above BIG_SIZE, 3x3 above BIG_SIZE2
         size = world.body[idx, 0]
         for lo, hi, thr in ((0, 2, BIG_SIZE), (-1, 2, BIG_SIZE2)):
-            big = size > thr
+            big = live & (size > thr)  # a mask, not a gather: shapes stay fixed
             for dy in range(lo, hi):
                 for dx in range(lo, hi):
-                    trail[(cy[big] + dy) % H, (cx[big] + dx) % W] = col[big]
+                    draw(cx + dx, cy + dy, big)
+    on = hit[:-1].view(H, W, 1)
+    trail.copy_(torch.where(on, lay[:-1].view(H, W, 3), trail))
     if DAYNIGHT:  # night dims and blues the world, but creatures stay visible
         dark = 1 - light_at(world.t)
         img = img * (1 - 0.7 * dark) + NIGHT_TINT * dark * 0.12

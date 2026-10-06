@@ -72,6 +72,39 @@ def test_reproduce_needs_energy_and_free_slots(monkeypatch):
     assert (w.energy == 2 * REPRO_E).all()
 
 
+def test_bucket_sizes():
+    sizes = {world.bucket(n) for n in range(1, N_MAX + 1, 37)}
+    assert all(world.bucket(n) >= n for n in range(0, 20_000, 7))
+    assert world.bucket(0) == 0 and world.bucket(N_MAX) == N_MAX
+    assert world.bucket(5000) == 5120 and world.bucket(9000) <= 9000 * 1.25
+    assert len(sizes) < 40  # few shapes, so MPS graphs are reused
+
+
+def test_first_slots_puts_set_slots_first():
+    m = torch.zeros(N_MAX, dtype=torch.bool, device=DEV)
+    m[[5, 2, 900]] = True
+    idx = world.first_slots(m, 1024)
+    assert idx[:3].tolist() == [2, 5, 900]
+    assert not m[idx[3:]].any() and len(set(idx.tolist())) == 1024
+
+
+def test_asexual_padding_leaves_others_alone(monkeypatch):
+    # Padding parents are distinct slots that may hold living, ineligible creatures:
+    # their energy must not be halved and they must not reproduce.
+    monkeypatch.setattr(world, "SEX", 0)
+    w = make_world()
+    w.alive[:] = False
+    w.alive[:100] = True
+    w.energy[:100] = 1.0  # below REPRO_E
+    w.energy[50] = 2 * REPRO_E
+    uid0 = int(w.next_uid)
+    w.reproduce()
+    assert int(w.alive.sum()) == 101
+    assert (w.energy[:50] == 1.0).all() and (w.energy[51:100] == 1.0).all()
+    assert float(w.energy[50]) == REPRO_E
+    assert int(w.next_uid) == uid0 + 1  # uids stay consecutive despite padding
+
+
 def test_step_saves_brain_memory():
     w = make_world()
     assert (w.h == 0).all()
@@ -384,7 +417,7 @@ def test_pairing_only_within_a_cell(monkeypatch):
     w.pos[5] = 30.5
     w.pos[6] = 40.5
     for _ in range(5):
-        a, b, ok = w.pair_up(torch.arange(7, device=DEV), 3)
+        a, b, ok = w.pair_up(torch.arange(N_MAX, device=DEV) < 7, 7, 3)
         assert int(ok.sum()) == 2
         a, b = a[ok], b[ok]
         assert (w.pos[a] // 1 == w.pos[b] // 1).all()
