@@ -176,6 +176,26 @@ N_HID = 16
 K_MAX = 8  # max loop count
 MUT_STD = 0.03
 LOOP_MUT_P = 0.05
+# Founder brains: scale each genome block by gain / sqrt(fan-in), so a random brain
+# reacts to what it senses instead of saturating into a fixed turn (0 = every gene
+# randn * 0.5, the old start, where a quarter of founders just circle).
+INIT_FANIN = 1
+INIT_IN = 2.5  # input weights: drive ~ this x the sensors' typical size
+INIT_REC = 1.0  # recurrent weights: ~1 sits at the edge of chaos, good for memory
+INIT_BIAS = 0.5  # bias std (not divided by fan-in): the constant, sense-blind part
+INIT_OUT = 1.0  # output weights
+
+# ---- behaviour ----
+SENSE_NORM = 1  # creature density, carrion and aggression pass through tanh(gain x),
+SENSE_GAIN = 20.0  # so one neighbour reads ~0.25 rather than ~0.01 (0 = raw sensors)
+# With SENSE_NORM, the side food sensors read tanh(CONTRAST_GAIN x (side - mean) /
+# (mean + FOOD_EPS)) and the centre one tanh(FOOD_GAIN x food), not raw food.
+CONTRAST_GAIN = 2.0
+FOOD_EPS = 0.01
+FOOD_GAIN = 5.0
+TURN_COST = 0.01  # energy per radian turned: circling on the spot is no longer free
+FLOCK = 1  # sensor: the summed heading of creatures ahead, in my frame (0 = off)
+DILUTE = 1  # an attack is split among everyone else in the cell: safety in numbers
 
 
 N_IN: int
@@ -192,6 +212,8 @@ def _derive():
     N_IN += 2 * len(SENSE_ANGLES) * TERRAIN
     # then, if STORMS, rain x3; then, if VOLCANO, heat x3
     N_IN += len(SENSE_ANGLES) * (STORMS + VOLCANO)
+    # then, if FLOCK, the heading of the crowd ahead (along, sideways)
+    N_IN += 2 * FLOCK
     # then, if DAYNIGHT, the light level (always the last column)
     N_IN += DAYNIGHT
     # turn, speed, one deposit per pheromone channel, then attack if PREDATION,

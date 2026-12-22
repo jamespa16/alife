@@ -2,7 +2,30 @@
 
 import torch
 
-from .config import K_MAX, N_HID, N_IN, N_OUT
+from .config import (
+    INIT_BIAS,
+    INIT_FANIN,
+    INIT_IN,
+    INIT_OUT,
+    INIT_REC,
+    K_MAX,
+    N_HID,
+    N_IN,
+    N_OUT,
+)
+
+
+def init_scale(device):
+    """Per-gene std for founder genomes, [G], in the layout think() slices."""
+    if not INIT_FANIN:
+        return torch.tensor(0.5, device=device)
+    parts = [
+        (N_HID * N_IN, INIT_IN / N_IN**0.5),
+        (N_HID * N_HID, INIT_REC / N_HID**0.5),
+        (N_HID, INIT_BIAS),
+        (N_OUT * N_HID, INIT_OUT / N_HID**0.5),
+    ]
+    return torch.cat([torch.full((n,), v, device=device) for n, v in parts])
 
 
 def think(genome, loops, x, h, pad=None):

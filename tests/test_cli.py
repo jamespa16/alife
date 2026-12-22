@@ -219,3 +219,17 @@ def test_volcano_toggle_columns_and_reproducible(tmp_path):
     cols = {"erupting", "lava", "burned"}
     assert cols <= rows[1][0].keys() and not cols & rows[0][0].keys()
     assert float(rows[1][-1]["lava"]) > 0  # the first vent wakes at t=150
+
+
+@pytest.mark.parametrize(
+    "name", ["INIT_FANIN", "SENSE_NORM", "TURN_COST", "FLOCK", "DILUTE"]
+)
+def test_behaviour_toggles_run_and_reproduce(tmp_path, name):
+    outs = []
+    for i in range(2):
+        log = tmp_path / f"{name}{i}.csv"
+        r = alife("--headless", "--steps", "20", "--seed", "2", "--log", str(log),
+                  "--log-every", "10", "--set", f"{name}=0", *SMALL)  # fmt: skip
+        assert r.returncode == 0, r.stderr
+        outs.append(log.read_text())
+    assert outs[0] == outs[1]

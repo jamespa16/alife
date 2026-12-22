@@ -25,19 +25,25 @@ from .config import (
     BOMB_P,
     BOMB_R,
     COMPILE,
+    CONTRAST_GAIN,
     DAY_PERIOD,
     DAYNIGHT,
     DEV,
     DIET_INIT,
     DIET_MUT_STD,
+    DILUTE,
     EAT_RATE,
     ERUPT_STEPS,
     FERT_DRIFT,
+    FLOCK,
+    FOOD_EPS,
+    FOOD_GAIN,
     FOOD_GROWTH,
     GIVE_BIAS,
     GIVE_COST,
     GIVE_FLOOR,
     GIVE_RATE,
+    INIT_FANIN,
     K_MAX,
     LAVA_COOL,
     LAVA_FLOW,
@@ -83,6 +89,8 @@ from .config import (
     SENSE_ANGLES,
     SENSE_COST,
     SENSE_DIST,
+    SENSE_GAIN,
+    SENSE_NORM,
     SEX,
     SEX_COST,
     SHARE,
@@ -107,6 +115,7 @@ from .config import (
     TERRAIN,
     TERRAIN_SCALE,
     THINK_COST,
+    TURN_COST,
     VOLCANO,
     VOLCANO_GAP,
     VOLCANO_H,
@@ -331,7 +340,7 @@ class World:
         s.age = torch.zeros(N_MAX, dtype=torch.long, device=DEV)
         s.alive = torch.zeros(N_MAX, dtype=torch.bool, device=DEV)
         s.alive[:N_INIT] = True
-        s.genome = torch.randn(N_MAX, G, device=DEV) * 0.5
+        s.genome = torch.randn(N_MAX, G, device=DEV) * brain.init_scale(DEV)
         s.loops = torch.randint(1, 5, (N_MAX,), device=DEV)
         s.h = torch.zeros(N_MAX, N_HID, device=DEV)  # brain memory, kept across steps
         # Diet gene: 0 = herbivore, 1 = carnivore. No RNG is drawn when predation is off.
@@ -465,6 +474,14 @@ class World:
         if PREDATION:  # carrion and last step's aggression
             grids += [s.meat, s.aggr]
         heading = s.heading[idx]
+        if FLOCK:  # summed heading vectors per cell, quantised so the sum is exact
+            hv = torch.stack([heading.cos(), heading.sin()]) * alive_f
+            hv = (hv * 1024).round() / 1024
+            grids += list(
+                torch.zeros(2, H * W, device=DEV)
+                .scatter_add_(1, cell.expand(2, -1), hv)
+                .view(2, H, W)
+            )
         ang = heading[:, None] + s.sense_a[None]
         reach = SENSE_DIST * body[:, 2:3]  # sensing range gene
         if DAYNIGHT:  # night shortens sight
@@ -474,12 +491,26 @@ class World:
         sy = (pos[:, 1:2] + reach * ang.sin()).floor().long() % H
         near = blur(torch.stack(grids))[:, sy, sx]  # [len(grids), n, 3]
         # To add a sensor group: append [n, k] here and bump N_IN in config.
+        if SENSE_NORM:  # counts of creatures, carrion and attacks are small numbers
+            k = 2 + 2 * PREDATION
+            near[1:k] = (near[1:k] * SENSE_GAIN).tanh()
+            # Food is seen like an eye adapts to light: the side points report
+            # contrast with the mean of the three points, relative to that mean (a
+            # 0.003 food difference is invisible, a 30% one is not), the centre the
+            # level.
+            f = near[0].clone()
+            m = f.mean(1, keepdim=True)
+            rel = (f - m) / (m + FOOD_EPS)
+            near[0] = (rel * CONTRAST_GAIN).tanh()
+            near[0, :, 1] = (f[:, 1] * FOOD_GAIN).tanh()
         sensors = [near[0], near[1], (energy / REPRO_E)[:, None]]
         if PHERO_CH:  # scent per channel at each sense point -> [n, 3 * PHERO_CH]
             smell = s.phero[:, sy, sx].tanh()  # [C, n, 3]
             sensors.append(smell.permute(1, 0, 2).flatten(1))
         if PREDATION:  # carrion and aggression at each sense point
-            sensors += [near[2].tanh(), near[3].tanh()]
+            sensors += (
+                [near[2], near[3]] if SENSE_NORM else [near[2].tanh(), near[3].tanh()]
+            )
         if TERRAIN:  # wall and poison at each sense point -> [n, 6]
             sensors.append(s.terr_s[:, sy, sx].permute(1, 0, 2).flatten(1))
         if STORMS:  # rain at each sense point -> [n, 3]
@@ -489,6 +520,11 @@ class World:
                 sensors.append(blur(s.lava, 3)[sy, sx].tanh())
             else:
                 sensors.append(torch.zeros(n, len(SENSE_ANGLES), device=DEV))
+        if FLOCK:  # which way the crowd ahead is going, in my frame -> [n, 2]
+            fx, fy = near[-2].sum(1), near[-1].sum(1)  # over the three sense points
+            c, sn = heading.cos(), heading.sin()
+            rel = torch.stack([fx * c + fy * sn, fy * c - fx * sn], 1)
+            sensors.append((rel * SENSE_GAIN).tanh())  # [along, to my +turn side]
         if DAYNIGHT:  # time of day -> [n, 1]
             sensors.append(torch.full((n, 1), light, device=DEV))
         x = torch.cat(sensors, 1)
@@ -543,6 +579,8 @@ class World:
             atk = (atk * body[:, 0] * 1024).round() / 1024
             a_cell = torch.zeros(H * W, device=DEV).scatter_add_(0, cell, atk)
             loss = ATTACK_RATE * (a_cell[cell] - atk) / body[:, 0] * alive_f
+            if DILUTE:  # each attack is spread over everyone else in the cell
+                loss = loss / (count[cell] - 1).clamp(min=1)
             loss = (loss.minimum(energy.clamp(min=0)) * 1024).floor() / 1024
             stolen = torch.zeros(H * W, device=DEV).scatter_add_(0, cell, loss)
             share = atk / a_cell[cell].clamp(min=1e-6)
@@ -581,6 +619,8 @@ class World:
 
         # Metabolism and death.
         energy = energy + (bite - (BASE_COST + MOVE_COST * speed + THINK_COST * loops))
+        if TURN_COST:
+            energy = energy - TURN_COST * turn.abs()
         if drop is not None:
             energy = energy - PHERO_COST * drop.sum(0)
         if atk is not None:
@@ -863,9 +903,10 @@ class World:
     def update_species(s):
         """Cluster living genomes into species whose ids persist across passes.
 
-        Creatures within SPECIES_DIST (RMS per gene) of a known species' mean genome
-        join it; the rest form new species by greedy leader clustering (at most
-        SPECIES_NEW_MAX per pass, stragglers join the nearest). A new species' parent
+        Creatures within SPECIES_DIST (RMS per gene, in units where founder genes have
+        std 0.5) of a known species' mean genome join it; the rest form new species
+        by greedy leader clustering (at most SPECIES_NEW_MAX per pass, stragglers
+        join the nearest). A new species' parent
         is the most common previous species among its members. Species left without
         members go extinct. Both kinds of event are appended to s.events. Syncs the
         host, so only call it rarely."""
@@ -878,6 +919,10 @@ class World:
             s.sp_rep = s.sp_rep[:0]
             return
         g = s.genome[idx]
+        if (
+            INIT_FANIN
+        ):  # measure in founder-sized units: blocks start at different scales
+            g = g * (0.5 / brain.init_scale(DEV))
         prev = s.species[idx]
         k_old = len(old_ids)
         assigned = torch.full((len(idx),), -1, device=DEV)

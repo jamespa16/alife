@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 
@@ -1161,7 +1163,7 @@ def test_rain_sensor_sits_before_heat_and_light(monkeypatch, no_wander):
     w.alive[0] = True
     w.pos[0] = torch.tensor([300.5, 300.5], device=DEV)
     x = _first_input(monkeypatch, w)
-    end = config.N_IN - config.DAYNIGHT - 3 * config.VOLCANO  # heat comes between
+    end = config.N_IN - config.DAYNIGHT - 2 * config.FLOCK - 3 * config.VOLCANO
     rain = x[0, end - 3 : end]
     assert (rain > 0.9).all() and (rain <= 1).all()
 
@@ -1345,7 +1347,7 @@ def test_heat_sensor_sits_before_the_light_column(monkeypatch):
     w.elev.fill_(100.0)
     w.elev[290:311, 290:340] = 0.0  # a basin, so it stays put this step
     x = _first_input(monkeypatch, w)
-    end = config.N_IN - config.DAYNIGHT
+    end = config.N_IN - config.DAYNIGHT - 2 * config.FLOCK  # flock sits between
     heat = x[0, end - 3 : end]
     assert (heat > 0.9).all() and (heat <= 1).all()
     w = _volcano_world()
@@ -1386,3 +1388,131 @@ def test_volcano_render_and_vents(tmp_path):
     w.save(tmp_path / "w.alife")
     w2 = World.load(tmp_path / "w.alife")
     assert torch.equal(w2.lava, w.lava) and w2.lava_busy == w.lava_busy
+
+
+def test_founder_genome_scales_by_fan_in(monkeypatch):
+    from alife import brain
+
+    scale = brain.init_scale(DEV)
+    if not config.INIT_FANIN:
+        assert float(scale) == 0.5
+        return
+    nh, ni, no = N_HID, config.N_IN, config.N_OUT
+    assert scale.shape == (config.G,)
+    a, b = nh * ni, nh * ni + nh * nh
+    assert float(scale[0]) == pytest.approx(config.INIT_IN / ni**0.5)
+    assert float(scale[a]) == pytest.approx(config.INIT_REC / nh**0.5)
+    assert float(scale[b]) == pytest.approx(config.INIT_BIAS)
+    assert float(scale[-1]) == pytest.approx(config.INIT_OUT / nh**0.5)
+    assert len(scale[b + nh :]) == no * nh
+    monkeypatch.setattr(brain, "INIT_FANIN", 0)
+    assert float(brain.init_scale(DEV)) == 0.5
+
+
+def _pair_ahead(w, heading1):
+    """Creature 0 at (50.5, 50.5) facing +x; creature 1 at SENSE_DIST ahead."""
+    w.alive[:] = False
+    w.alive[:2] = True
+    w.pos[0] = torch.tensor([50.5, 50.5], device=DEV)
+    w.pos[1] = torch.tensor([50.5 + config.SENSE_DIST, 50.5], device=DEV)
+    w.heading[0], w.heading[1] = 0.0, heading1
+    w.loops[:2] = 1
+    w.body[:] = 1.0
+
+
+def test_density_sensor_sees_one_neighbour(monkeypatch):
+    if not config.SENSE_NORM:
+        pytest.skip("SENSE_NORM off")
+    w = make_world()
+    _pair_ahead(w, 0.0)
+    w.t = config.DAY_PERIOD // 4 - 1  # noon: full sensing reach
+    x = _first_input(monkeypatch, w)
+    one = math.tanh(config.SENSE_GAIN / 81)  # one creature in a 9x9 blur
+    assert float(x[0, 4]) == pytest.approx(one, rel=1e-4)  # centre crowd sensor
+
+
+def test_flock_sensor_reads_heading_ahead_in_own_frame(monkeypatch):
+    if not config.FLOCK:
+        pytest.skip("FLOCK off")
+    col = config.N_IN - config.DAYNIGHT - 2
+
+    def seen(h1):
+        w = make_world()
+        _pair_ahead(w, h1)
+        w.t = config.DAY_PERIOD // 4 - 1
+        return _first_input(monkeypatch, w)[0, col : col + 2].tolist()
+
+    same, opposite, side = seen(0.0), seen(math.pi), seen(math.pi / 2)
+    assert same[0] > 0.1 and abs(same[1]) < 0.01  # going my way
+    assert opposite[0] < -0.1 and abs(opposite[1]) < 0.01  # coming at me
+    assert side[1] > 0.1 and abs(side[0]) < 0.01  # heading to my +turn side
+
+
+def test_attack_is_diluted_among_the_crowd():
+    if not (config.PREDATION and config.DILUTE):
+        pytest.skip("PREDATION or DILUTE off")
+    w = _arena(3)
+    w.diet[:3] = 1.0
+    _set_attack(w, [20.0, -20.0, -20.0])  # one hunter, two prey
+    w.step()
+    gain = config.ATTACK_RATE
+    for prey in (1, 2):  # each prey takes half the blow
+        assert float(w.energy[prey]) == pytest.approx(1 - gain / 2 - 0.04, abs=0.03)
+    assert float(w.energy[0]) == pytest.approx(1 + gain - 0.04, abs=0.03)
+
+
+def test_turning_costs_energy():
+    if not config.TURN_COST:
+        pytest.skip("TURN_COST off")
+    w = _arena(2)
+    w.pos[1] = 200.5  # apart, so nobody shares or fights
+    nh = N_HID
+    b = nh * config.N_IN + nh * nh
+    w.genome[:2, b : b + nh] = 5.0  # hidden state saturates at 1
+    w.genome[0, b + nh : b + 2 * nh] = 50.0 / nh  # creature 0 turns hard
+    w.step()
+    paid = float(w.energy[1] - w.energy[0])
+    assert paid == pytest.approx(config.TURN_COST * config.MAX_TURN, rel=0.02)
+
+
+def test_n_in_counts_flock_sensor(monkeypatch):
+    saved = (config.N_IN, config.G)
+    try:
+        monkeypatch.setattr(config, "FLOCK", 0)
+        config._derive()
+        off = config.N_IN
+        monkeypatch.setattr(config, "FLOCK", 1)
+        config._derive()
+        assert config.N_IN == off + 2
+    finally:
+        monkeypatch.undo()
+        config._derive()
+    assert (config.N_IN, config.G) == saved
+
+
+def test_food_sensor_reads_contrast_and_level(monkeypatch):
+    if not config.SENSE_NORM:
+        pytest.skip("SENSE_NORM off")
+
+    def seen(patch):
+        w = make_world()
+        w.alive[:] = False
+        w.alive[0] = True
+        w.pos[0] = torch.tensor([300.5, 300.5], device=DEV)
+        w.heading[0] = 0.0
+        w.body[0] = 1.0
+        w.t = config.DAY_PERIOD // 4 - 1  # noon: full reach
+        w.food[:] = 0.02
+        w.fert[:] = 0.02
+        if patch:  # a richer patch around the +turn sense point only
+            a = config.SENSE_ANGLES[-1]
+            x = int(300.5 + config.SENSE_DIST * math.cos(a))
+            y = int(300.5 + config.SENSE_DIST * math.sin(a))
+            w.food[y - 1 : y + 2, x - 1 : x + 2] = 0.2
+        return _first_input(monkeypatch, w)[0, :3].tolist()
+
+    left, centre, right = seen(False)
+    assert abs(left) < 1e-4 and abs(right) < 1e-4  # even food: no contrast
+    assert centre == pytest.approx(math.tanh(config.FOOD_GAIN * 0.02), rel=1e-3)
+    left, _, right = seen(True)
+    assert right > 0.2 and left < -0.2  # a faint patch reads loud and clear

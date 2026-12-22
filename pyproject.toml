@@ -24,3 +24,5 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Saved worlds are ~800 MB each; only keep tmp_path dirs of failing tests.
+tmp_path_retention_policy = "failed"
